@@ -93,6 +93,18 @@ struct phy_configure_opts_dp {
 	 *
 	 */
 	u8 set_voltages : 1;
+
+	/**
+	 * @lanes_reversed:
+	 *
+	 * Output flag, set by the PHY driver in phy_configure(): the PHY's
+	 * lanes are mirrored, as with a flipped USB-C plug on a PHY that can't
+	 * undo the flip itself. The controller has to use PHY lane 3 - n
+	 * wherever it would otherwise use lane n. PHY drivers that don't need
+	 * it leave it alone.
+	 *
+	 */
+	u8 lanes_reversed : 1;
 };
 
 #endif /* __PHY_DP_H_ */

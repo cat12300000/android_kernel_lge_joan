@@ -451,12 +451,17 @@ static void msm_dp_ctrl_config_ctrl_link(struct msm_dp_ctrl_private *ctrl,
 static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
 {
 	u32 *lane_map = ctrl->link->lane_map;
+	/* A flipped plug mirrors the PHY's lanes: use lane 3 - n instead of n */
+	u32 flip = ctrl->phy_opts.dp.lanes_reversed ? 3 : 0;
 	u32 ln_mapping;
 
-	ln_mapping = lane_map[0] << LANE0_MAPPING_SHIFT;
-	ln_mapping |= lane_map[1] << LANE1_MAPPING_SHIFT;
-	ln_mapping |= lane_map[2] << LANE2_MAPPING_SHIFT;
-	ln_mapping |= lane_map[3] << LANE3_MAPPING_SHIFT;
+	ln_mapping = (lane_map[0] ^ flip) << LANE0_MAPPING_SHIFT;
+	ln_mapping |= (lane_map[1] ^ flip) << LANE1_MAPPING_SHIFT;
+	ln_mapping |= (lane_map[2] ^ flip) << LANE2_MAPPING_SHIFT;
+	ln_mapping |= (lane_map[3] ^ flip) << LANE3_MAPPING_SHIFT;
+
+	drm_dbg_dp(ctrl->drm_dev, "lane mapping 0x%x reversed=%d\n",
+		   ln_mapping, !!flip);
 
 	msm_dp_write_link(ctrl, REG_DP_LOGICAL2PHYSICAL_LANE_MAPPING,
 			ln_mapping);
@@ -1660,6 +1665,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	u8 assr;
 	struct msm_dp_link_info link_info = {0};
 
+	/* The training patterns have to leave on the lanes the PHY powers */
+	msm_dp_ctrl_lane_mapping(ctrl);
 	msm_dp_ctrl_config_ctrl_link(ctrl, panel);
 	msm_dp_ctrl_config_ctrl_streams(ctrl, panel);
 

@@ -521,6 +521,8 @@ struct qmp_phy_cfg {
 	 * reset in DP mode, and release the TCSR I/O clamp (MSM8998).
 	 */
 	bool dp_mode_switch_in_reset;
+	/* A flipped plug is handled by the controller's lane map */
+	bool dp_flip_in_controller;
 
 	/* DP PHY callbacks */
 	void (*dp_aux_init)(struct qmp_usbc *qmp);
@@ -883,6 +885,7 @@ static const struct qmp_phy_cfg msm8998_usb3dp_phy_cfg = {
 	.dp_phy_pd_ctl		= MSM8998_DP_PHY_PD_CTL,
 	.dp_link_clk_2x		= true,
 	.dp_mode_switch_in_reset = true,
+	.dp_flip_in_controller	= true,
 
 	.dp_aux_init		= msm8998_qmp_dp_aux_init,
 	.configure_dp_tx	= msm8998_qmp_configure_dp_tx,
@@ -1317,15 +1320,9 @@ static int msm8998_qmp_configure_dp_phy(struct qmp_usbc *qmp)
 	writel(pd_ctl, dp_phy + MSM8998_DP_PHY_PD_CTL);
 
 	/*
-	 * Qualcomm's driver also swaps logical lanes 0<->3 and 1<->2 in the
-	 * controller's lane map for a flipped plug. The msm DP driver's map is
-	 * fixed from data-lanes, so with a flipped plug logical lanes 0/1 still
-	 * go to TX1, which is powered down here: link training will fail.
+	 * The controller mirrors the PHY lanes in its lane map (0<->3, 1<->2)
+	 * for a flipped plug: see lanes_reversed in qmp_usbc_dp_configure().
 	 */
-	if (reverse)
-		dev_warn_once(qmp->dev,
-			      "DP on a flipped plug is not supported yet, turn the USB-C plug over\n");
-
 	writel(vco_div, dp_phy + MSM8998_DP_PHY_VCO_DIV);
 	/* Bits 1:0 = 0: the link clock output is VCO/5, twice the link rate */
 	writel(reverse ? 0x48 : 0x58, dp_phy + MSM8998_DP_PHY_MODE);
@@ -1664,6 +1661,11 @@ static int qmp_usbc_dp_configure(struct phy *phy, union phy_configure_opts *opts
 		cfg->configure_dp_tx(qmp);
 		qmp->dp_opts.set_voltages = 0;
 	}
+
+	/* The controller has to undo a flipped plug in its lane map */
+	if (cfg->dp_flip_in_controller)
+		opts->dp.lanes_reversed =
+			qmp->orientation == TYPEC_ORIENTATION_REVERSE;
 
 	mutex_unlock(&qmp->phy_mutex);
 
