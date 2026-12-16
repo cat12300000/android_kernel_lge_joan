@@ -17,6 +17,7 @@ description:
 properties:
   compatible:
     enum:
+      - qcom,msm8998-qmp-usb3-dp-phy
       - qcom,qcs615-qmp-usb3-dp-phy
       - qcom,shikra-qmp-usb3-dp-phy
 
@@ -83,6 +84,10 @@ properties:
         $ref: /schemas/graph.yaml#/properties/port
         description: Incoming endpoint from the USB controller
 
+      port@2:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Incoming endpoint from the DisplayPort controller
+
 required:
   - compatible
   - reg
@@ -104,6 +109,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - qcom,msm8998-qmp-usb3-dp-phy
               - qcom,shikra-qmp-usb3-dp-phy
     then:
       properties:
