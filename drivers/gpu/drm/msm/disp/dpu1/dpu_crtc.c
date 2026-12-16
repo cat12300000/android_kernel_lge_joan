@@ -1919,8 +1919,18 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
 
-	if (dpu_kms->catalog->dspp_count) {
+	/*
+	 * Where some mixers have no DSPP (on MSM8998 only LM_0 and LM_1 do),
+	 * offer color management only on as many CRTCs as can get one, at up
+	 * to two mixers each. Userspace sets even an identity CTM where it
+	 * finds the property, and the modeset then fails for lack of a DSPP.
+	 */
+	if (dpu_kms->catalog->dspp_count &&
+	    (dpu_kms->catalog->dspp_count >= dpu_kms->catalog->mixer_count ||
+	     drm_crtc_index(crtc) < DIV_ROUND_UP(dpu_kms->catalog->dspp_count, 2))) {
 		const struct dpu_dspp_cfg *dspp = &dpu_kms->catalog->dspp[0];
+
+		dpu_crtc->uses_dspp = true;
 
 		if (dspp->sblk->gc.base) {
 			drm_mode_crtc_set_gamma_size(crtc, DPU_GAMMA_LUT_SIZE);
