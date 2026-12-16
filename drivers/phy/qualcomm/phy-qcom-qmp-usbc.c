@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_graph.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -22,6 +23,7 @@
 #include <linux/slab.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
+#include <drm/bridge/aux-bridge.h>
 #include <dt-bindings/phy/phy-qcom-qmp.h>
 
 #include "phy-qcom-qmp-common.h"
@@ -35,6 +37,24 @@
 #define PHY_INIT_COMPLETE_TIMEOUT		10000
 #define SW_PORTSELECT_VAL			BIT(0)
 #define SW_PORTSELECT_MUX			BIT(1)
+
+/*
+ * MSM8998's DP_PHY block sits at the same place as QCS615's (+0x1000), but it
+ * has no CFG_1, so every register from PD_CTL on is 4 bytes below the
+ * QSERDES_DP_PHY_* / V2 layout. Offsets from Qualcomm's msm-4.4 DP PLL driver
+ * for MSM8998 (mdss-dp-pll-8998.h).
+ */
+#define MSM8998_DP_PHY_CFG			0x010
+#define MSM8998_DP_PHY_PD_CTL			0x014
+#define MSM8998_DP_PHY_MODE			0x018
+#define MSM8998_DP_PHY_AUX_CFG(n)		(0x01c + 4 * (n))
+#define MSM8998_DP_PHY_AUX_INTERRUPT_MASK	0x044
+#define MSM8998_DP_PHY_AUX_INTERRUPT_CLEAR	0x048
+#define MSM8998_DP_PHY_VCO_DIV			0x064
+#define MSM8998_DP_PHY_TX0_TX1_LANE_CTL		0x068
+#define MSM8998_DP_PHY_TX2_TX3_LANE_CTL		0x084
+#define MSM8998_DP_PHY_AUX_INTERRUPT_STATUS	0x0b8
+#define MSM8998_DP_PHY_STATUS			0x0bc
 
 /* set of registers with offsets different per-PHY */
 enum qphy_reg_layout {
@@ -367,6 +387,83 @@ static const struct qmp_phy_init_tbl qcs615_dp_tx_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V3_TX_RES_CODE_LANE_OFFSET_RX, 0x12),
 };
 
+/* MSM8998 DP PLL and TX values: msm-4.4 mdss-dp-pll-8998-util.c */
+static const struct qmp_phy_init_tbl msm8998_dp_serdes_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SVS_MODE_CLK_SEL, 0x01),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYSCLK_EN_SEL, 0x37),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CLK_ENABLE1, 0x0e),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYSCLK_BUF_ENABLE, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CLK_SELECT, 0x30),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_INTEGLOOP_GAIN0_MODE0, 0x3f),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_INTEGLOOP_GAIN1_MODE0, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_VCO_TUNE_MAP, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_BG_TIMER, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_BG_TIMER, 0x0a),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CORECLK_DIV_MODE0, 0x05),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_VCO_TUNE_CTRL, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CP_CTRL_MODE0, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_PLL_CCTRL_MODE0, 0x36),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_PLL_RCTRL_MODE0, 0x16),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_PLL_IVCO, 0x07),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_BIAS_EN_CLKBUFLR_EN, 0x37),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CORE_CLK_EN, 0x0f),
+};
+
+static const struct qmp_phy_init_tbl msm8998_dp_serdes_tbl_rbr[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYS_CLK_CTRL, 0x02),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_HSCLK_SEL, 0x2c),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP_EN, 0x04),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DEC_START_MODE0, 0x69),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START1_MODE0, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START2_MODE0, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START3_MODE0, 0x07),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CMN_CONFIG, 0x42),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP1_MODE0, 0xbf),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP2_MODE0, 0x21),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP3_MODE0, 0x00),
+};
+
+static const struct qmp_phy_init_tbl msm8998_dp_serdes_tbl_hbr[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYS_CLK_CTRL, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_HSCLK_SEL, 0x84),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP_EN, 0x08),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DEC_START_MODE0, 0x69),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START1_MODE0, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START2_MODE0, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START3_MODE0, 0x07),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CMN_CONFIG, 0x02),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP1_MODE0, 0x3f),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP2_MODE0, 0x38),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP3_MODE0, 0x00),
+};
+
+static const struct qmp_phy_init_tbl msm8998_dp_serdes_tbl_hbr2[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_SYS_CLK_CTRL, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_HSCLK_SEL, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP_EN, 0x08),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DEC_START_MODE0, 0x8c),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START1_MODE0, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START2_MODE0, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_DIV_FRAC_START3_MODE0, 0x0a),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_CMN_CONFIG, 0x12),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP1_MODE0, 0x7f),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP2_MODE0, 0x70),
+	QMP_PHY_INIT_CFG(QSERDES_V3_COM_LOCK_CMP3_MODE0, 0x00),
+};
+
+static const struct qmp_phy_init_tbl msm8998_dp_tx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_TRANSCEIVER_BIAS_EN, 0x1a),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_VMODE_CTRL1, 0x40),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_PRE_STALL_LDO_BOOST_EN, 0x30),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_INTERFACE_SELECT, 0x3d),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_CLKBUF_ENABLE, 0x0f),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_RESET_TSYNC_EN, 0x03),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_TRAN_DRVR_EMP_EN, 0x03),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_PARRATE_REC_DETECT_IDLE_EN, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_TX_INTERFACE_MODE, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V3_TX_TX_BAND, 0x04),
+};
+
 struct qmp_usbc_offsets {
 	u16 serdes;
 	u16 pcs;
@@ -411,6 +508,19 @@ struct qmp_phy_cfg {
 
 	const u8 (*swing_tbl)[4][4];
 	const u8 (*pre_emphasis_tbl)[4][4];
+
+	/* DP_PHY_PD_CTL offset, for the power-off path shared by all SoCs */
+	u16 dp_phy_pd_ctl;
+	/*
+	 * The link clock output is VCO/5, twice the link rate, and the display
+	 * clock controller divides it by 2 (MSM8998). Otherwise it is VCO/10.
+	 */
+	bool dp_link_clk_2x;
+	/*
+	 * Write USB3_DP_PHYMODE while the PHY BCRs are held, so the PHY leaves
+	 * reset in DP mode, and release the TCSR I/O clamp (MSM8998).
+	 */
+	bool dp_mode_switch_in_reset;
 
 	/* DP PHY callbacks */
 	void (*dp_aux_init)(struct qmp_usbc *qmp);
@@ -678,6 +788,7 @@ static const struct qmp_phy_cfg qcs615_usb3dp_phy_cfg = {
 
 	.swing_tbl		= &qcs615_dp_voltage_swing_hbr2_rbr,
 	.pre_emphasis_tbl	= &qcs615_dp_pre_emphasis_hbr2_rbr,
+	.dp_phy_pd_ctl		= QSERDES_DP_PHY_PD_CTL,
 
 	.dp_aux_init		= qcs615_qmp_dp_aux_init,
 	.configure_dp_tx	= qcs615_qmp_configure_dp_tx,
@@ -718,6 +829,7 @@ static const struct qmp_phy_cfg shikra_usb3dp_phy_cfg = {
 
 	.swing_tbl		= &qcs615_dp_voltage_swing_hbr2_rbr,
 	.pre_emphasis_tbl	= &qcs615_dp_pre_emphasis_hbr2_rbr,
+	.dp_phy_pd_ctl		= QSERDES_DP_PHY_PD_CTL,
 
 	.dp_aux_init		= qcs615_qmp_dp_aux_init,
 	.configure_dp_tx	= qcs615_qmp_configure_dp_tx,
@@ -728,6 +840,60 @@ static const struct qmp_phy_cfg shikra_usb3dp_phy_cfg = {
 	.num_resets		= ARRAY_SIZE(shikra_usb3dpphy_reset_l),
 	.vreg_list		= qmp_phy_qcs615_vreg_l,
 	.num_vregs		= ARRAY_SIZE(qmp_phy_qcs615_vreg_l),
+};
+
+static void msm8998_qmp_dp_aux_init(struct qmp_usbc *qmp);
+static void msm8998_qmp_configure_dp_tx(struct qmp_usbc *qmp);
+static int msm8998_qmp_configure_dp_phy(struct qmp_usbc *qmp);
+static int msm8998_qmp_calibrate_dp_phy(struct qmp_usbc *qmp);
+
+/*
+ * The MSM8998 PHY carries USB3 or DP, never both at once: TCSR
+ * USB3_DP_PHYMODE gives the whole QMP block to one of them.
+ */
+static const struct qmp_phy_cfg msm8998_usb3dp_phy_cfg = {
+	.offsets		= &qmp_usbc_usb3dp_offsets_qcs615,
+
+	.serdes_tbl		= msm8998_usb3_serdes_tbl,
+	.serdes_tbl_num		= ARRAY_SIZE(msm8998_usb3_serdes_tbl),
+	.tx_tbl			= msm8998_usb3_tx_tbl,
+	.tx_tbl_num		= ARRAY_SIZE(msm8998_usb3_tx_tbl),
+	.rx_tbl			= msm8998_usb3_rx_tbl,
+	.rx_tbl_num		= ARRAY_SIZE(msm8998_usb3_rx_tbl),
+	.pcs_tbl		= msm8998_usb3_pcs_tbl,
+	.pcs_tbl_num		= ARRAY_SIZE(msm8998_usb3_pcs_tbl),
+
+	.regs			= qmp_v3_usb3phy_regs_layout,
+
+	.dp_serdes_tbl		= msm8998_dp_serdes_tbl,
+	.dp_serdes_tbl_num	= ARRAY_SIZE(msm8998_dp_serdes_tbl),
+	.dp_tx_tbl		= msm8998_dp_tx_tbl,
+	.dp_tx_tbl_num		= ARRAY_SIZE(msm8998_dp_tx_tbl),
+
+	.serdes_tbl_rbr		= msm8998_dp_serdes_tbl_rbr,
+	.serdes_tbl_rbr_num	= ARRAY_SIZE(msm8998_dp_serdes_tbl_rbr),
+	.serdes_tbl_hbr		= msm8998_dp_serdes_tbl_hbr,
+	.serdes_tbl_hbr_num	= ARRAY_SIZE(msm8998_dp_serdes_tbl_hbr),
+	.serdes_tbl_hbr2	= msm8998_dp_serdes_tbl_hbr2,
+	.serdes_tbl_hbr2_num	= ARRAY_SIZE(msm8998_dp_serdes_tbl_hbr2),
+
+	/* Same values as Qualcomm's msm-4.4 mdss_dp_aux.c for MSM8998 */
+	.swing_tbl		= &qcs615_dp_voltage_swing_hbr2_rbr,
+	.pre_emphasis_tbl	= &qcs615_dp_pre_emphasis_hbr2_rbr,
+	.dp_phy_pd_ctl		= MSM8998_DP_PHY_PD_CTL,
+	.dp_link_clk_2x		= true,
+	.dp_mode_switch_in_reset = true,
+
+	.dp_aux_init		= msm8998_qmp_dp_aux_init,
+	.configure_dp_tx	= msm8998_qmp_configure_dp_tx,
+	.configure_dp_phy	= msm8998_qmp_configure_dp_phy,
+	.calibrate_dp_phy	= msm8998_qmp_calibrate_dp_phy,
+
+	/* "phy_phy", "dp_phy", "phy": the same three BCRs as Shikra */
+	.reset_list		= shikra_usb3dpphy_reset_l,
+	.num_resets		= ARRAY_SIZE(shikra_usb3dpphy_reset_l),
+	.vreg_list		= qmp_phy_msm8998_vreg_l,
+	.num_vregs		= ARRAY_SIZE(qmp_phy_msm8998_vreg_l),
 };
 
 static void qmp_usbc_set_phy_mode(struct qmp_usbc *qmp, bool is_dp)
@@ -1035,6 +1201,238 @@ static int qcs615_qmp_calibrate_dp_phy(struct qmp_usbc *qmp)
 	return 0;
 }
 
+/*
+ * The PHY's AUX error latch. LG's mdss_dp_aux.c clears it before every AUX
+ * transfer and after a PHY AUX error. msm DP clears it through its own AUX
+ * block (REG_DP_PHY_AUX_INTERRUPT_*), which LG's MSM8998 register map does
+ * not have, so do it here at init and on every AUX recalibration.
+ */
+static void msm8998_qmp_dp_aux_clear(struct qmp_usbc *qmp)
+{
+	void __iomem *dp_phy = qmp->dp_dp_phy;
+
+	readl(dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_STATUS);
+	writel(0x1f, dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+	writel(0x9f, dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+	writel(0x00, dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+}
+
+static void msm8998_qmp_dp_aux_init(struct qmp_usbc *qmp)
+{
+	/* AUX_CFG0..9 from qcom,aux-cfgN-settings in LG's stock joan DTB */
+	static const u8 aux_cfg[] = {
+		0x00, 0x13, 0x00, 0x00, 0x0a, 0x26, 0x0a, 0x03, 0xbb, 0x03,
+	};
+	void __iomem *dp_phy = qmp->dp_dp_phy;
+	int i;
+
+	writel(DP_PHY_PD_CTL_PWRDN | DP_PHY_PD_CTL_AUX_PWRDN |
+	       DP_PHY_PD_CTL_LANE_0_1_PWRDN | DP_PHY_PD_CTL_LANE_2_3_PWRDN |
+	       DP_PHY_PD_CTL_PLL_PWRDN,
+	       dp_phy + MSM8998_DP_PHY_PD_CTL);
+
+	for (i = 0; i < ARRAY_SIZE(aux_cfg); i++)
+		writel(aux_cfg[i], dp_phy + MSM8998_DP_PHY_AUX_CFG(i));
+	qmp->dp_aux_cfg = 0;
+
+	writel(PHY_AUX_DEC_ERR_MASK | PHY_AUX_SYNC_ERR_MASK |
+	       PHY_AUX_ALIGN_ERR_MASK | PHY_AUX_REQ_ERR_MASK,
+	       dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_MASK);
+
+	msm8998_qmp_dp_aux_clear(qmp);
+
+	dev_dbg(qmp->dev, "DP_PHY rev %02x%02x%02x%02x PD_CTL %#x AUX_CFG1 %#x STATUS %#x\n",
+		readl(dp_phy + 0x0c) & 0xff, readl(dp_phy + 0x08) & 0xff,
+		readl(dp_phy + 0x04) & 0xff, readl(dp_phy) & 0xff,
+		readl(dp_phy + MSM8998_DP_PHY_PD_CTL),
+		readl(dp_phy + MSM8998_DP_PHY_AUX_CFG(1)),
+		readl(dp_phy + MSM8998_DP_PHY_STATUS));
+}
+
+static void msm8998_qmp_configure_dp_tx(struct qmp_usbc *qmp)
+{
+	qcs615_qmp_configure_dp_swing(qmp);
+}
+
+static int msm8998_qmp_dp_poll(struct qmp_usbc *qmp, void __iomem *reg,
+			       u32 mask, const char *what)
+{
+	u32 status;
+
+	if (readl_poll_timeout(reg, status, status & mask, 500, 10000)) {
+		dev_err(qmp->dev, "%s not ready, status %#x\n", what, status);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+/*
+ * PLL and lane bring-up, in the order of dp_config_vco_rate() and
+ * dp_pll_enable() in Qualcomm's msm-4.4 MSM8998 DP PLL driver. The common
+ * PLL and TX tables are already written by qmp_usbc_dp_power_on().
+ */
+static int msm8998_qmp_configure_dp_phy(struct qmp_usbc *qmp)
+{
+	const struct phy_configure_opts_dp *dp_opts = &qmp->dp_opts;
+	bool reverse = (qmp->orientation == TYPEC_ORIENTATION_REVERSE);
+	void __iomem *dp_phy = qmp->dp_dp_phy;
+	void __iomem *tx = qmp->dp_tx;
+	void __iomem *tx2 = qmp->dp_tx2;
+	u32 pd_ctl, vco_div, lane_mode, bias_en, drvr_en;
+	unsigned long pixel_freq;
+	int ret;
+
+	switch (dp_opts->link_rate) {
+	case 1620:
+		vco_div = 0x1;
+		pixel_freq = 1620000000UL / 2;
+		lane_mode = 0xf6;
+		break;
+	case 2700:
+		vco_div = 0x1;
+		pixel_freq = 2700000000UL / 2;
+		lane_mode = 0xc6;
+		break;
+	case 5400:
+		vco_div = 0x2;
+		pixel_freq = 5400000000UL / 4;
+		lane_mode = 0xf6;
+		break;
+	default:
+		dev_err(qmp->dev, "link rate:%d not supported\n", dp_opts->link_rate);
+		return -EINVAL;
+	}
+
+	/*
+	 * With 1 or 2 lanes only the TX block on the active side of the plug
+	 * is powered: lanes 2/3 (TX1) for a normal plug, 0/1 (TX0) flipped.
+	 */
+	pd_ctl = DP_PHY_PD_CTL_PWRDN | DP_PHY_PD_CTL_AUX_PWRDN |
+		 DP_PHY_PD_CTL_PLL_PWRDN;
+	if (dp_opts->lanes == 4 || reverse)
+		pd_ctl |= DP_PHY_PD_CTL_LANE_0_1_PWRDN;
+	if (dp_opts->lanes == 4 || !reverse)
+		pd_ctl |= DP_PHY_PD_CTL_LANE_2_3_PWRDN;
+	writel(pd_ctl, dp_phy + MSM8998_DP_PHY_PD_CTL);
+
+	/*
+	 * Qualcomm's driver also swaps logical lanes 0<->3 and 1<->2 in the
+	 * controller's lane map for a flipped plug. The msm DP driver's map is
+	 * fixed from data-lanes, so with a flipped plug logical lanes 0/1 still
+	 * go to TX1, which is powered down here: link training will fail.
+	 */
+	if (reverse)
+		dev_warn_once(qmp->dev,
+			      "DP on a flipped plug is not supported yet, turn the USB-C plug over\n");
+
+	writel(vco_div, dp_phy + MSM8998_DP_PHY_VCO_DIV);
+	/* Bits 1:0 = 0: the link clock output is VCO/5, twice the link rate */
+	writel(reverse ? 0x48 : 0x58, dp_phy + MSM8998_DP_PHY_MODE);
+	writel(0x05, dp_phy + MSM8998_DP_PHY_TX0_TX1_LANE_CTL);
+	writel(0x05, dp_phy + MSM8998_DP_PHY_TX2_TX3_LANE_CTL);
+
+	clk_set_rate(qmp->dp_link_hw.clk, dp_opts->link_rate * 2 * 100000UL);
+	clk_set_rate(qmp->dp_pixel_hw.clk, pixel_freq);
+
+	writel(0x01, dp_phy + MSM8998_DP_PHY_CFG);
+	writel(0x05, dp_phy + MSM8998_DP_PHY_CFG);
+	writel(0x01, dp_phy + MSM8998_DP_PHY_CFG);
+	writel(0x09, dp_phy + MSM8998_DP_PHY_CFG);
+
+	writel(0x20, qmp->dp_serdes + QSERDES_V3_COM_RESETSM_CNTRL);
+
+	ret = msm8998_qmp_dp_poll(qmp, qmp->dp_serdes + QSERDES_V3_COM_C_READY_STATUS,
+				  BIT(0), "C_READY");
+	if (ret)
+		return ret;
+
+	writel(0x19, dp_phy + MSM8998_DP_PHY_CFG);
+
+	ret = msm8998_qmp_dp_poll(qmp, dp_phy + MSM8998_DP_PHY_STATUS,
+				  BIT(1), "PHY_READY");
+	if (ret)
+		return ret;
+
+	if (dp_opts->lanes == 1) {
+		bias_en = 0x3e;
+		drvr_en = 0x13;
+	} else {
+		bias_en = 0x3f;
+		drvr_en = 0x10;
+	}
+
+	if (dp_opts->lanes == 4 || reverse) {
+		writel(bias_en, tx + QSERDES_V3_TX_TRANSCEIVER_BIAS_EN);
+		writel(drvr_en, tx + QSERDES_V3_TX_HIGHZ_DRVR_EN);
+	}
+	if (dp_opts->lanes == 4 || !reverse) {
+		writel(bias_en, tx2 + QSERDES_V3_TX_TRANSCEIVER_BIAS_EN);
+		writel(drvr_en, tx2 + QSERDES_V3_TX_HIGHZ_DRVR_EN);
+	}
+
+	writel(0x0a, tx + QSERDES_V3_TX_TX_POL_INV);
+	writel(0x0a, tx2 + QSERDES_V3_TX_TX_POL_INV);
+
+	writel(0x18, dp_phy + MSM8998_DP_PHY_CFG);
+	usleep_range(2000, 2500);
+	writel(0x19, dp_phy + MSM8998_DP_PHY_CFG);
+
+	writel(lane_mode, tx + QSERDES_V3_TX_LANE_MODE_1);
+	writel(lane_mode, tx2 + QSERDES_V3_TX_LANE_MODE_1);
+
+	writel(0x1f, tx + QSERDES_V3_TX_CLKBUF_ENABLE);
+	writel(0x1f, tx2 + QSERDES_V3_TX_CLKBUF_ENABLE);
+	writel(0x0f, tx + QSERDES_V3_TX_CLKBUF_ENABLE);
+	writel(0x0f, tx2 + QSERDES_V3_TX_CLKBUF_ENABLE);
+
+	writel(0x09, dp_phy + MSM8998_DP_PHY_CFG);
+	usleep_range(2000, 2500);
+	writel(0x19, dp_phy + MSM8998_DP_PHY_CFG);
+	usleep_range(2000, 2500);
+
+	ret = msm8998_qmp_dp_poll(qmp, dp_phy + MSM8998_DP_PHY_STATUS,
+				  BIT(1), "PHY_READY after lane mode");
+	if (ret)
+		return ret;
+
+	writel(0x2a, tx + QSERDES_V3_TX_TX_DRV_LVL);
+	writel(0x2a, tx2 + QSERDES_V3_TX_TX_DRV_LVL);
+	writel(0x20, tx + QSERDES_V3_TX_TX_EMP_POST1_LVL);
+	writel(0x20, tx2 + QSERDES_V3_TX_TX_EMP_POST1_LVL);
+	writel(0x11, tx + QSERDES_V3_TX_RES_CODE_LANE_OFFSET_TX);
+	writel(0x11, tx2 + QSERDES_V3_TX_RES_CODE_LANE_OFFSET_TX);
+	writel(0x11, tx + QSERDES_V3_TX_RES_CODE_LANE_OFFSET_RX);
+	writel(0x11, tx2 + QSERDES_V3_TX_RES_CODE_LANE_OFFSET_RX);
+
+	return 0;
+}
+
+static int msm8998_qmp_calibrate_dp_phy(struct qmp_usbc *qmp)
+{
+	static const u8 cfg1_settings[] = { 0x13, 0x23, 0x1d };
+	void __iomem *dp_phy = qmp->dp_dp_phy;
+
+	/*
+	 * msm DP calls this after repeated AUX failures. AUX_INTERRUPT_STATUS
+	 * tells a dead line (0) from a sink whose replies don't decode (sync
+	 * or decode errors, e.g. AUX+/- swapped).
+	 */
+	dev_dbg(qmp->dev, "AUX recal: AUX_INT_STATUS %#x STATUS %#x PD_CTL %#x AUX_CFG1 %#x\n",
+		readl(dp_phy + MSM8998_DP_PHY_AUX_INTERRUPT_STATUS),
+		readl(dp_phy + MSM8998_DP_PHY_STATUS),
+		readl(dp_phy + MSM8998_DP_PHY_PD_CTL),
+		readl(dp_phy + MSM8998_DP_PHY_AUX_CFG(1)));
+	msm8998_qmp_dp_aux_clear(qmp);
+
+	qmp->dp_aux_cfg++;
+	qmp->dp_aux_cfg %= ARRAY_SIZE(cfg1_settings);
+	writel(cfg1_settings[qmp->dp_aux_cfg],
+	       dp_phy + MSM8998_DP_PHY_AUX_CFG(1));
+
+	return 0;
+}
+
 static int qmp_usbc_usb_power_on(struct phy *phy)
 {
 	struct qmp_usbc *qmp = phy_get_drvdata(phy);
@@ -1193,6 +1591,36 @@ static int qmp_usbc_dp_enable(struct phy *phy)
 	if (ret)
 		goto dp_init_unlock;
 
+	if (cfg->dp_mode_switch_in_reset && qmp->tcsr_map) {
+		u32 clamp = 0, mode = 0;
+
+		/*
+		 * LG's mdss_dp_phy_initialize(): "To switch the usb3_phy to
+		 * operate in DP mode, the phy and PLL should have the reset
+		 * lines asserted". Hold the BCRs across the switch, so the
+		 * PHY leaves reset (in qmp_usbc_com_init()) in DP mode.
+		 */
+		ret = reset_control_bulk_assert(qmp->num_resets, qmp->resets);
+		if (ret)
+			goto dp_init_unlock;
+		usleep_range(2000, 2500);
+
+		if (qmp->vls_clamp_reg)
+			regmap_read(qmp->tcsr_map, qmp->vls_clamp_reg, &clamp);
+		if (qmp->dp_phy_mode_reg)
+			regmap_read(qmp->tcsr_map, qmp->dp_phy_mode_reg, &mode);
+		dev_dbg(qmp->dev, "DP enable: TCSR clamp %#x mode %#x\n",
+			clamp, mode);
+
+		/*
+		 * The I/O clamp is only meant for USB autonomous mode, and
+		 * DP doesn't go through the USB path that releases it.
+		 */
+		if (qmp->vls_clamp_reg)
+			regmap_write(qmp->tcsr_map, qmp->vls_clamp_reg, 0);
+		qmp_usbc_set_phy_mode(qmp, true);
+	}
+
 	ret = qmp_usbc_com_init(phy);
 	if (ret)
 		goto dp_init_unlock;
@@ -1300,6 +1728,7 @@ static int qmp_usbc_dp_power_on(struct phy *phy)
 
 	void __iomem *tx = qmp->dp_tx;
 	void __iomem *tx2 = qmp->dp_tx2;
+	int ret;
 
 	/*
 	 * FIXME: SW_PORTSELECT handling for DP orientation flip is not implemented.
@@ -1319,8 +1748,16 @@ static int qmp_usbc_dp_power_on(struct phy *phy)
 	/* Configure special DP tx tunings */
 	cfg->configure_dp_tx(qmp);
 
-	/* Configure link rate, swing, etc. */
-	cfg->configure_dp_phy(qmp);
+	/*
+	 * Configure link rate, swing, etc. A failure is logged but not
+	 * returned: msm DP ignores phy_power_on()'s result and powers the PHY
+	 * off anyway, and phy-core only counts a successful power_on, so an
+	 * error here would unbalance power_count and stop every later
+	 * power_on (other link rates, replug) from reaching this function.
+	 */
+	ret = cfg->configure_dp_phy(qmp);
+	if (ret)
+		dev_err(qmp->dev, "DP PHY bring-up failed: %d\n", ret);
 
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -1334,7 +1771,7 @@ static int qmp_usbc_dp_power_off(struct phy *phy)
 	mutex_lock(&qmp->phy_mutex);
 
 	/* Assert DP PHY power down */
-	writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+	writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + qmp->cfg->dp_phy_pd_ctl);
 
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -1647,29 +2084,32 @@ static const struct clk_ops qmp_dp_pixel_clk_ops = {
 
 static int qmp_dp_link_clk_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 {
-	switch (req->rate) {
-	case 162000000:
-	case 270000000:
-	case 540000000:
+	const struct qmp_usbc *qmp = container_of(hw, struct qmp_usbc, dp_link_hw);
+	unsigned long mult = qmp->cfg->dp_link_clk_2x ? 2 : 1;
+
+	if (req->rate == 162000000UL * mult ||
+	    req->rate == 270000000UL * mult ||
+	    req->rate == 540000000UL * mult)
 		return 0;
-	default:
-		return -EINVAL;
-	}
+
+	return -EINVAL;
 }
 
 static unsigned long qmp_dp_link_clk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 {
 	const struct qmp_usbc *qmp;
 	const struct phy_configure_opts_dp *dp_opts;
+	unsigned long mult;
 
 	qmp = container_of(hw, struct qmp_usbc, dp_link_hw);
 	dp_opts = &qmp->dp_opts;
+	mult = qmp->cfg->dp_link_clk_2x ? 2 : 1;
 
 	switch (dp_opts->link_rate) {
 	case 1620:
 	case 2700:
 	case 5400:
-		return dp_opts->link_rate * 100000;
+		return dp_opts->link_rate * 100000UL * mult;
 	default:
 		return 0;
 	}
@@ -2004,6 +2444,21 @@ static int qmp_usbc_probe(struct platform_device *pdev)
 		goto err_node_put;
 
 	/*
+	 * With a DP input port (port@2) the PHY sits in the DRM bridge chain
+	 * between the DP controller and the USB-C connector's HPD bridge.
+	 */
+	if (qmp->dp_serdes) {
+		struct device_node *dp_port = of_graph_get_port_by_id(dev->of_node, 2);
+
+		if (dp_port) {
+			of_node_put(dp_port);
+			ret = drm_aux_bridge_register(dev);
+			if (ret)
+				goto err_node_put;
+		}
+	}
+
+	/*
 	 * Enable runtime PM before creating the PHYs, phy_create() only enables
 	 * it on the PHY devices if already enabled on the parent. Hold a usage
 	 * reference so callbacks cannot run until the PHY is ready.
@@ -2063,6 +2518,9 @@ err_node_put:
 
 static const struct of_device_id qmp_usbc_of_match_table[] = {
 	{
+		.compatible = "qcom,msm8998-qmp-usb3-dp-phy",
+		.data = &msm8998_usb3dp_phy_cfg,
+	}, {
 		.compatible = "qcom,msm8998-qmp-usb3-phy",
 		.data = &msm8998_usb3phy_cfg,
 	}, {
