@@ -68,6 +68,13 @@ properties:
           - description: offset of the PHY mode register
     description: Clamp and PHY mode register present in the TCSR
 
+  mode-switch:
+    description:
+      Flag the PHY as possible handler of USB Type-C altmode switching. It runs
+      either USB3 or DisplayPort, so it hands itself to DisplayPort in the
+      DisplayPort altmode and back to USB3 afterwards.
+    type: boolean
+
   orientation-switch:
     description:
       Flag the PHY as possible handler of USB Type-C orientation switching
