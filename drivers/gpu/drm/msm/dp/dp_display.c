@@ -55,6 +55,8 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	/* between link preparation and post_disable, with plugged_lock */
+	bool prepared;
 
 	struct drm_device *drm_dev;
 
@@ -493,6 +495,13 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
+	/*
+	 * If the display is on, its disable path still needs the PHY and lets
+	 * go of it. Otherwise nothing would, and USB3 can't have it back.
+	 */
+	if (!dp->msm_dp_display.is_edp && !dp->prepared)
+		msm_dp_display_host_phy_exit(dp);
+
 	if (dp->plugged) {
 		pm_runtime_put_sync(&pdev->dev);
 		dp->plugged = false;
@@ -639,6 +648,10 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return rc;
 	}
+
+	mutex_lock(&dp->plugged_lock);
+	dp->prepared = true;
+	mutex_unlock(&dp->plugged_lock);
 
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
@@ -915,17 +928,21 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		return status;
 	}
 
-	phy_deinit = msm_dp_display_host_phy_init(priv);
-
-	msm_dp_aux_enable_xfers(priv->aux, true);
-
+	/*
+	 * Look for a sink before taking the PHY, which may be running USB3
+	 * until there is one.
+	 */
 	ret = msm_dp_aux_is_link_connected(priv->aux);
 	DRM_DEBUG_DP("aux link status: %x\n", ret);
 	if (!priv->plugged && !ret) {
 		DRM_DEBUG_DP("aux not connected\n");
-		priv->plugged = false;
-		goto end;
+		pm_runtime_put_sync(&dp->pdev->dev);
+		return status;
 	}
+
+	phy_deinit = msm_dp_display_host_phy_init(priv);
+
+	msm_dp_aux_enable_xfers(priv->aux, true);
 
 	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
 	if (ret) {
@@ -1487,6 +1504,13 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
 static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+
+	/* Unplugged while on, or never got past link training */
+	mutex_lock(&dp->plugged_lock);
+	dp->prepared = false;
+	if (!msm_dp_display->is_edp && !dp->plugged)
+		msm_dp_display_host_phy_exit(dp);
+	mutex_unlock(&dp->plugged_lock);
 
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 
