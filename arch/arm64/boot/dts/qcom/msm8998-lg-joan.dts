@@ -1274,7 +1274,7 @@
 	 * is set -- nothing attached, or the port driver not loaded -- dwc3
 	 * stays a gadget, so the RAM-boot USB console does not depend on it.
 	 */
-	phys = <&qusb2phy>, <&usb3phy>;
+	phys = <&qusb2phy>, <&usb3phy QMP_USB43DP_USB3_PHY>;
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
@@ -1284,13 +1284,47 @@
 	remote-endpoint = <&pmi8998_hs_in>;
 };
 
+/*
+ * The USB3 PHY with its DP half: DP_PHY at +0x1000, DP TX at +0x1400 and
+ * +0x1800, DP PLL at +0x1c00. TCSR +0xb248 (USB3_DP_PHYMODE) hands the
+ * block to USB3 or to DP, never to both: as a mode-switch, the PHY goes to
+ * DP when a monitor shows up in DP alt mode, which leaves USB 2.0, and back
+ * to USB3 when it is unplugged. It feeds mmcc the DP link and pixel clocks.
+ */
 &usb3phy {
+	compatible = "qcom,msm8998-qmp-usb3-dp-phy";
+	reg = <0x0c010000 0x2000>;
+
+	/delete-property/ clock-output-names;
+	#clock-cells = <1>;
+	#phy-cells = <1>;
+
+	resets = <&gcc GCC_USB3PHY_PHY_BCR>,
+		 <&gcc GCC_USB3_DP_PHY_BCR>,
+		 <&gcc GCC_USB3_PHY_BCR>;
+	reset-names = "phy_phy",
+		      "dp_phy",
+		      "phy";
+
+	qcom,tcsr-reg = <&tcsr_regs_2 0xb244 0xb248>;
+
 	vdda-phy-supply = <&vreg_l1a_0p875>;
 	vdda-pll-supply = <&vreg_l2a_1p2>;
 
+	mode-switch;
 	orientation-switch;
 
 	status = "okay";
+
+	ports {
+		port@2 {
+			reg = <2>;
+
+			usb3phy_dp_in: endpoint {
+				remote-endpoint = <&mdss_dp_out>;
+			};
+		};
+	};
 };
 
 &usb3phy_out {
@@ -1305,15 +1339,10 @@
 		 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>,
 		 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
 		 <&mdss_hdmi_phy>,
-		 <0>,
-		 <0>,
+		 <&usb3phy QMP_USB43DP_DP_LINK_CLK>,
+		 <&usb3phy QMP_USB43DP_DP_VCO_DIV_CLK>,
 		 <&gcc GCC_MMSS_GPLL0_DIV_CLK>;
 };
-
-/*
- * DisplayPort alt mode stays off until the donor USB3+DP combo PHY is
- * ported; the recovery image uses the base 7.3 USB3-only PHY.
- */
 
 &wifi {
 	vdd-0.8-cx-mx-supply = <&vreg_l5a_0p8>;
@@ -1432,6 +1461,37 @@
 
 &mdss_mdp {
 	status = "okay";
+};
+
+/*
+ * USB-C DisplayPort alt mode: DP controller -> QMP PHY (aux bridge) ->
+ * PMI8998 Type-C connector (HPD bridge). The connector's DP altmode is
+ * driven by typec_displayport, and the SBU mux routes AUX.
+ */
+&mdss_dp {
+	phys = <&usb3phy QMP_USB43DP_DP_PHY>;
+	phy-names = "dp";
+
+	assigned-clocks = <&mmcc DP_LINK_CLK_SRC>,
+			  <&mmcc DP_PIXEL_CLK_SRC>;
+	assigned-clock-parents = <&usb3phy QMP_USB43DP_DP_LINK_CLK>,
+				 <&usb3phy QMP_USB43DP_DP_VCO_DIV_CLK>;
+
+	status = "okay";
+};
+
+&mdss_dp_out {
+	/*
+	 * LG's qcom,logical2physical-lane-map is [02 03 01 00]. These go
+	 * straight into REG_DP_LOGICAL2PHYSICAL_LANE_MAPPING, as SM6150's
+	 * [03 02 00 01] became talos.dtsi's data-lanes. Listing all four
+	 * keeps the register equal to LG's. The lane count is the sink's
+	 * DPCD maximum (2 is expected in pin assignment D); if a sink claims
+	 * 4 there, link training falls back to fewer lanes.
+	 */
+	data-lanes = <2 3 1 0>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000>;
+	remote-endpoint = <&usb3phy_dp_in>;
 };
 
 &mdss_dsi0 {

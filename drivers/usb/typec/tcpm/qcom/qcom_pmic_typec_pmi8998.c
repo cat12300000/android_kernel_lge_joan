@@ -24,6 +24,8 @@
 #include <linux/kernel.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -100,6 +102,9 @@
 #define USBIN_PD_MAX_MA				3000
 #define USBIN_PD_MAX_MW				18000
 
+/* Time for the TCPM to act on a plug event that woke the system */
+#define PMI8998_WAKEUP_MS			2000
+
 struct pmic_typec_pmi8998 {
 	struct device			*dev;
 	struct tcpm_port		*tcpm_port;
@@ -114,6 +119,12 @@ struct pmic_typec_pmi8998 {
 	bool				debouncing_cc;
 	bool				cc_change_pending;
 	struct delayed_work		cc_debounce_dwork;
+
+	bool				suspended;
+	bool				irq_while_suspended;
+	bool				detached_while_suspended;
+	bool				report_detach;
+	struct work_struct		resume_work;
 
 	spinlock_t			lock;		/* Register atomicity */
 };
@@ -167,10 +178,27 @@ static void pmi8998_set_cc_debounce(struct pmic_typec_pmi8998 *port)
 static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 {
 	struct pmic_typec_pmi8998 *port = dev_id;
+	unsigned int stat;
 	bool cc_change;
 	unsigned long flags;
 
 	spin_lock_irqsave(&port->lock, flags);
+
+	/*
+	 * The TCPM's clients (the USB controller, DP) may still be asleep, so
+	 * leave the event to pmi8998_resume_work(). The partner may be back by
+	 * then, so note here if it is gone.
+	 */
+	if (port->suspended) {
+		port->irq_while_suspended = true;
+		if (!pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat) &&
+		    !(stat & CC_ATTACHED))
+			port->detached_while_suspended = true;
+		spin_unlock_irqrestore(&port->lock, flags);
+		pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
+		return IRQ_HANDLED;
+	}
+
 	cc_change = !port->debouncing_cc;
 	if (!cc_change)
 		port->cc_change_pending = true;
@@ -181,6 +209,49 @@ static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 		tcpm_cc_change(port->tcpm_port);
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * Runs from a freezable workqueue, i.e. once every device has resumed. If the
+ * partner was seen gone, report that once even if one is attached again: the
+ * TCPM would otherwise keep the old partner's contract and alternate modes.
+ */
+static void pmi8998_resume_work(struct work_struct *work)
+{
+	struct pmic_typec_pmi8998 *port =
+		container_of(work, struct pmic_typec_pmi8998, resume_work);
+	unsigned long flags;
+	bool changed;
+
+	spin_lock_irqsave(&port->lock, flags);
+	port->suspended = false;
+	changed = port->irq_while_suspended;
+	port->irq_while_suspended = false;
+	port->report_detach = port->detached_while_suspended;
+	port->detached_while_suspended = false;
+	spin_unlock_irqrestore(&port->lock, flags);
+
+	/* Without the wakeup the interrupt is off in suspend: always look */
+	if (!changed && device_may_wakeup(port->dev))
+		return;
+
+	tcpm_vbus_change(port->tcpm_port);
+	tcpm_cc_change(port->tcpm_port);
+}
+
+static void pmi8998_port_suspend(struct pmic_typec *tcpm)
+{
+	struct pmic_typec_pmi8998 *port = tcpm->pmic_typec_pmi8998;
+	unsigned long flags;
+
+	spin_lock_irqsave(&port->lock, flags);
+	port->suspended = true;
+	spin_unlock_irqrestore(&port->lock, flags);
+}
+
+static void pmi8998_port_resume(struct pmic_typec *tcpm)
+{
+	queue_work(system_freezable_wq, &tcpm->pmic_typec_pmi8998->resume_work);
 }
 
 static bool pmi8998_vbus_detect(struct pmic_typec_pmi8998 *port)
@@ -254,6 +325,10 @@ static int pmi8998_get_cc(struct tcpc_dev *tcpc, enum typec_cc_status *cc1,
 
 	if (port->debouncing_cc)
 		return -EBUSY;
+
+	/* Missed while suspended, see pmi8998_resume_work() */
+	if (xchg(&port->report_detach, false))
+		return 0;
 
 	ret = pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
 	if (ret)
@@ -433,6 +508,9 @@ static int pmi8998_start_toggling(struct tcpc_dev *tcpc,
 	 */
 	port->cc_change_pending = true;
 
+	/* The TCPM has let go of the old partner: show it the new one */
+	port->report_detach = false;
+
 	/* Force the state machine through Disabled so it toggles again */
 	ret = pmi8998_update(port, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL_REG,
 			     TYPEC_POWER_ROLE_CMD_MASK, TYPEC_DISABLE_CMD);
@@ -547,6 +625,7 @@ static void pmi8998_port_stop(struct pmic_typec *tcpm)
 	struct pmic_typec_pmi8998 *port = tcpm->pmic_typec_pmi8998;
 
 	disable_irq(port->irq);
+	cancel_work_sync(&port->resume_work);
 	cancel_delayed_work_sync(&port->cc_debounce_dwork);
 }
 
@@ -580,6 +659,7 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 	mutex_init(&port->vbus_lock);
 	spin_lock_init(&port->lock);
 	INIT_DELAYED_WORK(&port->cc_debounce_dwork, pmi8998_cc_debounce);
+	INIT_WORK(&port->resume_work, pmi8998_resume_work);
 
 	port->irq = platform_get_irq_byname(pdev, "type-c-change");
 	if (port->irq < 0)
@@ -588,6 +668,18 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 	ret = devm_request_threaded_irq(dev, port->irq, NULL, pmi8998_typec_isr,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"type-c-change", port);
+	if (ret)
+		return ret;
+
+	/*
+	 * The PMIC arbiter drops interrupts that are not wakeup sources while
+	 * suspended, so a partner that comes or goes would be missed.
+	 */
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	ret = devm_pm_set_wake_irq(dev, port->irq);
 	if (ret)
 		return ret;
 
@@ -604,6 +696,8 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 
 	tcpm->port_start = pmi8998_port_start;
 	tcpm->port_stop = pmi8998_port_stop;
+	tcpm->port_suspend = pmi8998_port_suspend;
+	tcpm->port_resume = pmi8998_port_resume;
 
 	return 0;
 }

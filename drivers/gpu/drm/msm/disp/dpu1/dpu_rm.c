@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s] " fmt, __func__
 #include "dpu_kms.h"
+#include "dpu_crtc.h"
 #include "dpu_hw_lm.h"
 #include "dpu_hw_ctl.h"
 #include "dpu_hw_cdm.h"
@@ -350,26 +351,28 @@ static bool _dpu_rm_check_lm_and_get_connected_blks(struct dpu_rm *rm,
 	return true;
 }
 
-static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
-			       struct dpu_global_state *global_state,
-			       uint32_t crtc_id,
-			       struct msm_display_topology *topology)
-
+/**
+ * _dpu_rm_find_lms - find free mixers for a topology
+ * @spare_dspps: skip mixers that have a DSPP
+ * Return: the number of mixers found, with their indices and those of their
+ *         pingpong and DSPP blocks in the arrays
+ */
+static int _dpu_rm_find_lms(struct dpu_rm *rm,
+			    struct dpu_global_state *global_state,
+			    uint32_t crtc_id,
+			    struct msm_display_topology *topology,
+			    bool spare_dspps,
+			    int *lm_idx, int *pp_idx, int *dspp_idx)
 {
-	int lm_idx[MAX_BLOCKS];
-	int pp_idx[MAX_BLOCKS];
-	int dspp_idx[MAX_BLOCKS] = {0};
 	int i, lm_count = 0;
-
-	if (!topology->num_lm) {
-		DPU_ERROR("zero LMs in topology\n");
-		return -EINVAL;
-	}
 
 	/* Find a primary mixer */
 	for (i = 0; i < ARRAY_SIZE(rm->mixer_blks) &&
 			lm_count < topology->num_lm; i++) {
 		if (!rm->mixer_blks[i])
+			continue;
+
+		if (spare_dspps && to_dpu_hw_mixer(rm->mixer_blks[i])->cap->dspp)
 			continue;
 
 		/*
@@ -410,6 +413,38 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 		}
 	}
 
+	return lm_count;
+}
+
+static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+			       struct dpu_global_state *global_state,
+			       struct drm_crtc *crtc,
+			       struct msm_display_topology *topology)
+
+{
+	uint32_t crtc_id = crtc->base.id;
+	int lm_idx[MAX_BLOCKS];
+	int pp_idx[MAX_BLOCKS];
+	int dspp_idx[MAX_BLOCKS] = {0};
+	int i, lm_count = 0;
+
+	if (!topology->num_lm) {
+		DPU_ERROR("zero LMs in topology\n");
+		return -EINVAL;
+	}
+
+	/*
+	 * Where only some mixers have a DSPP, leave those to the CRTCs that can
+	 * use one, even while these are off: they could not turn on again.
+	 */
+	if (!to_dpu_crtc(crtc)->uses_dspp)
+		lm_count = _dpu_rm_find_lms(rm, global_state, crtc_id, topology,
+					    true, lm_idx, pp_idx, dspp_idx);
+
+	if (lm_count != topology->num_lm)
+		lm_count = _dpu_rm_find_lms(rm, global_state, crtc_id, topology,
+					    false, lm_idx, pp_idx, dspp_idx);
+
 	if (lm_count != topology->num_lm) {
 		DPU_DEBUG("unable to find appropriate mixers\n");
 		return -ENAVAIL;
@@ -431,11 +466,13 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
 static int _dpu_rm_reserve_ctls(
 		struct dpu_rm *rm,
 		struct dpu_global_state *global_state,
-		uint32_t crtc_id,
+		struct drm_crtc *crtc,
 		const struct msm_display_topology *top)
 {
+	uint32_t crtc_id = crtc->base.id;
 	int ctl_idx[MAX_BLOCKS];
 	int i = 0, j, num_ctls;
+	unsigned int n = 0, skip = 0;
 	bool needs_split_display;
 
 	if (rm->has_legacy_ctls) {
@@ -446,20 +483,28 @@ static int _dpu_rm_reserve_ctls(
 		num_ctls = top->num_intf;
 
 		needs_split_display = _dpu_rm_needs_split_display(top);
+
+		/*
+		 * The flush that ends a command mode panel's use of a CTL stays
+		 * pending, as the panel takes no more frames. Another interface
+		 * on that CTL then waits for it in vain, so let each CRTC have
+		 * a CTL of its own, whichever of them is on.
+		 */
+		if (num_ctls == 1)
+			skip = drm_crtc_index(crtc);
 	} else {
 		/* use single CTL */
 		num_ctls = 1;
 		needs_split_display = false;
 	}
 
+retry:
 	for (j = 0; j < ARRAY_SIZE(rm->ctl_blks); j++) {
 		const struct dpu_hw_ctl *ctl;
 		unsigned long features;
 		bool has_split_display;
 
 		if (!rm->ctl_blks[j])
-			continue;
-		if (reserved_by_other(global_state->ctl_to_crtc_id, j, crtc_id))
 			continue;
 
 		ctl = to_dpu_hw_ctl(rm->ctl_blks[j]);
@@ -471,12 +516,23 @@ static int _dpu_rm_reserve_ctls(
 		if (needs_split_display != has_split_display)
 			continue;
 
+		if (n++ < skip)
+			continue;
+
+		if (reserved_by_other(global_state->ctl_to_crtc_id, j, crtc_id))
+			continue;
+
 		ctl_idx[i] = j;
 		DPU_DEBUG("CTL_%d match\n", j);
 
 		if (++i == num_ctls)
 			break;
 
+	}
+
+	if (i != num_ctls && skip) {
+		skip = 0;
+		goto retry;
 	}
 
 	if (i != num_ctls)
@@ -668,12 +724,13 @@ static int _dpu_rm_reserve_cdm(struct dpu_rm *rm,
 static int _dpu_rm_make_reservation(
 		struct dpu_rm *rm,
 		struct dpu_global_state *global_state,
-		uint32_t crtc_id,
+		struct drm_crtc *crtc,
 		struct msm_display_topology *topology)
 {
+	uint32_t crtc_id = crtc->base.id;
 	int ret;
 
-	ret = _dpu_rm_reserve_lms(rm, global_state, crtc_id, topology);
+	ret = _dpu_rm_reserve_lms(rm, global_state, crtc, topology);
 	if (ret) {
 		DPU_ERROR("unable to find appropriate mixers\n");
 		return ret;
@@ -686,8 +743,7 @@ static int _dpu_rm_make_reservation(
 			return ret;
 	}
 
-	ret = _dpu_rm_reserve_ctls(rm, global_state, crtc_id,
-			topology);
+	ret = _dpu_rm_reserve_ctls(rm, global_state, crtc, topology);
 	if (ret) {
 		DPU_ERROR("unable to find appropriate CTL\n");
 		return ret;
@@ -778,7 +834,7 @@ int dpu_rm_reserve(
 		      topology->num_lm, topology->num_dsc,
 		      topology->num_intf);
 
-	ret = _dpu_rm_make_reservation(rm, global_state, crtc->base.id, topology);
+	ret = _dpu_rm_make_reservation(rm, global_state, crtc, topology);
 	if (ret)
 		DPU_ERROR("failed to reserve hw resources: %d\n", ret);
 

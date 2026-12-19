@@ -698,16 +698,28 @@ static struct clk_rcg2 dp_crypto_clk_src = {
 	},
 };
 
+/*
+ * The DP PHY feeds "dplink" at twice the link rate (VCO/5), and the RCG
+ * divides it by 2, as in Qualcomm's msm-4.4 clock-mmss-8998.c.
+ */
+static const struct freq_tbl ftbl_dp_link_clk_src[] = {
+	F(162000000, P_DPLINK, 2, 0, 0),
+	F(270000000, P_DPLINK, 2, 0, 0),
+	F(540000000, P_DPLINK, 2, 0, 0),
+	{ }
+};
+
 static struct clk_rcg2 dp_link_clk_src = {
 	.cmd_rcgr = 0x2200,
 	.hid_width = 5,
 	.parent_map = mmss_xo_dp_map,
+	.freq_tbl = ftbl_dp_link_clk_src,
 	.clkr.hw.init = &(struct clk_init_data){
 		.name = "dp_link_clk_src",
 		.parent_data = mmss_xo_dp,
 		.num_parents = ARRAY_SIZE(mmss_xo_dp),
 		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_byte2_ops,
+		.ops = &clk_rcg2_ops,
 	},
 };
 

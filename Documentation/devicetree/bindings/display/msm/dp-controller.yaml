@@ -19,6 +19,7 @@ properties:
     oneOf:
       - enum:
           - qcom,glymur-dp
+          - qcom,msm8998-dp
           - qcom,sa8775p-dp
           - qcom,sc7180-dp
           - qcom,sc7280-dp
@@ -224,6 +225,22 @@ allOf:
           aux-bus: false
         required:
           - "#sound-dai-cells"
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              # SST only, with no P1 register block
+              - qcom,msm8998-dp
+    then:
+      properties:
+        reg:
+          maxItems: 4
+        clocks:
+          maxItems: 5
+        clock-names:
+          maxItems: 5
 
   - if:
       properties:
