@@ -154,26 +154,20 @@
 		};
 
 		/*
-		 * Byte-compatible with the downstream ramoops layout
-		 * (msm8998-joan_*.dtsi: mem-size 0x80000, console @0,
-		 * ftrace @0x40000, no dump/pmsg space): after a crashed
-		 * mainline boot falls back to the LG 4.4 kernel, Android
-		 * parses our console log and drops it in
-		 * /data/system/dropbox as SYSTEM_LAST_KMSG. Any other
-		 * split leaves the log invisible to downstream.
+		 * The whole 1 MiB downstream ramoops carve-out. The old
+		 * downstream-compatible split (console + ftrace only) left no
+		 * room for oops/panic records, so crashes and watchdog barks
+		 * vanished. Now: two 128 KiB panic/oops dumps, a 256 KiB
+		 * console and a 512 KiB pmsg buffer that keeps Android's last
+		 * logcat (/sys/fs/pstore/pmsg-ramoops-0) across a reset.
 		 */
 		ramoops@b0000000 {
 			compatible = "ramoops";
-			reg = <0x0 0xb0000000 0x0 0x80000>;
-			record-size = <0x1000>;
+			reg = <0x0 0xb0000000 0x0 0x100000>;
+			record-size = <0x20000>;
 			console-size = <0x40000>;
-			ftrace-size = <0x40000>;
-		};
-
-		/* rest of downstream's 1 MiB ramoops carve-out */
-		memory@b0080000 {
-			reg = <0x0 0xb0080000 0x0 0x80000>;
-			no-map;
+			pmsg-size = <0x80000>;
+			ecc-size = <16>;
 		};
 
 		/* LG's crash handler framebuffer (crash_fb_mem) */

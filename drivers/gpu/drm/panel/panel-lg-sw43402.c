@@ -38,6 +38,17 @@
 #define SW43402_DBV_MAX		255
 #define SW43402_WRCTRLD		0x07
 
+/*
+ * Android's doze brightness lands on the bottom of the user curve (DBV ~32
+ * here), which is unreadable for an always-on display. The only time the SoC
+ * enters system suspend with the panel still prepared is AOD
+ * (STATE_DOZE_SUSPEND), so raise the DBV there. The next brightness write
+ * from userspace (leaving doze) drops the boost. 0 disables it.
+ */
+static unsigned int aod_dbv = 80;
+module_param(aod_dbv, uint, 0644);
+MODULE_PARM_DESC(aod_dbv, "Panel DBV used while AOD keeps the panel lit in suspend (0 = off)");
+
 static const struct regulator_bulk_data sw43402_supplies[] = {
 	{ .supply = "vddio" },	/* 1.8 V, board gpio-enabled */
 	{ .supply = "vpnl" },	/* panel rail, board gpio-enabled */
@@ -99,6 +110,8 @@ static void sw43402_reset(struct sw43402_panel *ctx)
 	usleep_range(9000, 10000);
 }
 
+static void sw43402_aod_boost(struct sw43402_panel *ctx);
+
 static int sw43402_pm_notifier(struct notifier_block *nb,
 			       unsigned long action, void *data)
 {
@@ -106,6 +119,7 @@ static int sw43402_pm_notifier(struct notifier_block *nb,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		sw43402_aod_boost(ctx);
 		ctx->in_system_suspend = true;
 		break;
 	case PM_POST_SUSPEND:
@@ -426,6 +440,27 @@ static const u8 sw43402_blmap[SW43402_BLMAP_LEN] = {
 249,	249,	249,	249,	250,	251,	251,	252,
 253,	253,	253,	253,	254,	254,	254,	255,
 };
+
+/* Called before the SoC suspends with AOD showing: brighten the panel. */
+static void sw43402_aod_boost(struct sw43402_panel *ctx)
+{
+	struct backlight_device *bl = ctx->base.backlight;
+	unsigned int brightness, limit = READ_ONCE(aod_dbv);
+	u8 dbv;
+
+	if (!bl || !limit)
+		return;
+
+	mutex_lock(&bl->update_lock);
+	brightness = backlight_get_brightness(bl);
+	if (ctx->base.prepared && brightness &&
+	    sw43402_blmap[min_t(unsigned int, brightness, 255)] < limit) {
+		dbv = min_t(unsigned int, limit, SW43402_DBV_MAX);
+		mipi_dsi_dcs_write(ctx->link, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+				   &dbv, sizeof(dbv));
+	}
+	mutex_unlock(&bl->update_lock);
+}
 
 static int sw43402_backlight_update_status(struct backlight_device *bl)
 {

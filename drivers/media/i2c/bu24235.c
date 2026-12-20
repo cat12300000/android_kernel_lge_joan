@@ -38,6 +38,18 @@
  */
 #define BU24235_MAX_FOCUS_POS	1023
 
+/* Lens rest position (infinity end) used when parking before power-off. */
+#define BU24235_PARK_DAC	511
+
+/*
+ * Contrast AF sweeps the lens in large jumps. Driving each jump in one DAC
+ * write slams the barrel against its travel and is audible as a tick or
+ * buzz, so long moves are split into slew_step increments. 0 disables it.
+ */
+static unsigned int slew_step = 40;
+module_param(slew_step, uint, 0644);
+MODULE_PARM_DESC(slew_step, "Largest focus DAC change per write (0 = jump directly)");
+
 /* controller registers, 16-bit addresses */
 #define BU24235_OIS_START_DL	0xf010
 #define BU24235_OIS_COMPLETE_DL	0xf006
@@ -110,6 +122,8 @@ struct bu24235_device {
 	struct mutex mutex;
 	bool powered;
 	bool init_done;
+	bool dac_known;
+	s16 dac;
 };
 
 static inline struct bu24235_device *sd_to_bu24235(struct v4l2_subdev *sd)
@@ -402,6 +416,7 @@ static int bu24235_power_on(struct bu24235_device *bu24235)
 	usleep_range(1000, 1100);
 	bu24235->powered = true;
 	bu24235->init_done = false;
+	bu24235->dac_known = false;
 
 	return 0;
 }
@@ -417,6 +432,7 @@ static int bu24235_power_off(struct bu24235_device *bu24235)
 
 	gpiod_set_value_cansleep(bu24235->reset_gpio, 1);
 	bu24235->init_done = false;
+	bu24235->dac_known = false;
 
 	ret = regulator_disable(bu24235->vaf);
 	if (!ret)
@@ -490,6 +506,38 @@ static int bu24235_init(struct bu24235_device *bu24235)
 	return 0;
 }
 
+/* Move the lens to target, in slew_step increments when the start is known. */
+static int bu24235_move(struct bu24235_device *bu24235, s16 target)
+{
+	int step = min_t(unsigned int, READ_ONCE(slew_step), 1024);
+	int ret;
+
+	if (step && bu24235->dac_known) {
+		while (abs(target - bu24235->dac) > step) {
+			s16 next = bu24235->dac +
+				   (target > bu24235->dac ? step : -step);
+
+			ret = bu24235_write_s16(bu24235->client,
+						BU24235_VCM_DAC, next);
+			if (ret)
+				goto unknown;
+			bu24235->dac = next;
+			usleep_range(500, 700);
+		}
+	}
+
+	ret = bu24235_write_s16(bu24235->client, BU24235_VCM_DAC, target);
+	if (ret)
+		goto unknown;
+	bu24235->dac = target;
+	bu24235->dac_known = true;
+	return 0;
+
+unknown:
+	bu24235->dac_known = false;
+	return ret;
+}
+
 static int bu24235_set_focus(struct bu24235_device *bu24235, s32 val)
 {
 	s16 dac;
@@ -511,7 +559,7 @@ static int bu24235_set_focus(struct bu24235_device *bu24235, s32 val)
 
 	dac = (s16)(val - BU24235_MAX_FOCUS_POS / 2 - 1);
 
-	return bu24235_write_s16(bu24235->client, BU24235_VCM_DAC, dac);
+	return bu24235_move(bu24235, dac);
 }
 
 static int bu24235_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -549,6 +597,19 @@ static int bu24235_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 
 static int bu24235_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
+	struct bu24235_device *bu24235 = sd_to_bu24235(sd);
+
+	/*
+	 * Ease the lens back to its rest end before the supplies drop, so it
+	 * does not snap against the stop when the camera closes. Best effort:
+	 * the sensor may already have removed the shared rails.
+	 */
+	mutex_lock(&bu24235->mutex);
+	if (atomic_read(&sd->dev->power.usage_count) <= 1 &&
+	    bu24235->powered && bu24235->init_done && bu24235->dac_known)
+		bu24235_move(bu24235, BU24235_PARK_DAC);
+	mutex_unlock(&bu24235->mutex);
+
 	pm_runtime_put_autosuspend(sd->dev);
 
 	return 0;

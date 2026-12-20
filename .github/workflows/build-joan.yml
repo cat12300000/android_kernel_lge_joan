@@ -1,0 +1,58 @@
+name: Build joan kernel
+
+on:
+  push:
+    branches: [joan-stable]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install LLVM and build deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bc bison flex libssl-dev libelf-dev cpio lz4 python3 device-tree-compiler
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 22 || sudo ./llvm.sh 21
+          V=$(ls /usr/lib | sed -n 's/^llvm-\([0-9]*\)$/\1/p' | sort -n | tail -1)
+          echo "/usr/lib/llvm-$V/bin" >> "$GITHUB_PATH"
+
+      - name: Configure (config of the running phone)
+        run: |
+          clang --version | head -1
+          mkdir -p out
+          cp joan/device.config out/.config
+          make O=out ARCH=arm64 LLVM=1 olddefconfig
+          # Must equal the running kernel, or vendor modules will not load.
+          REL=$(make -s O=out ARCH=arm64 LLVM=1 kernelrelease)
+          echo "kernelrelease: $REL"
+          test "$REL" = "7.3.7-msm8998+"
+          # Show anything olddefconfig changed besides compiler info.
+          diff <(grep '^CONFIG_' joan/device.config | sort) <(grep '^CONFIG_' out/.config | sort) | grep -v -E 'CC_VERSION|CLANG_VERSION|LLD_VERSION|AS_VERSION|RUSTC|PAHOLE|GCC_ASM' || true
+
+      - name: Build
+        run: |
+          make O=out ARCH=arm64 LLVM=1 -j$(nproc) Image.gz qcom/msm8998-lg-joan.dtb 2>&1 | tee build.log | grep -E 'warning|error' || true
+          test -f out/arch/arm64/boot/Image.gz
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image.gz dist/
+          cp out/arch/arm64/boot/dts/qcom/msm8998-lg-joan.dtb dist/
+          cat dist/Image.gz dist/msm8998-lg-joan.dtb > dist/Image.gz-dtb
+          cp out/.config dist/config
+          make -s O=out ARCH=arm64 LLVM=1 kernelrelease > dist/kernelrelease
+          git rev-parse HEAD > dist/commit
+          sha256sum dist/* > dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joan-kernel-${{ github.sha }}
+          path: dist/
