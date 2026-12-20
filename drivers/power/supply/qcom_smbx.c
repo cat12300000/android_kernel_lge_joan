@@ -784,7 +784,7 @@ static void smb_bat_ov_work(struct work_struct *work)
 		(fv_sel & FLOAT_VOLTAGE_SETTING_MASK) * SMB2_FLOAT_VOLTAGE_STEP_UV;
 
 	/* Only restart when the fuel gauge confirms the battery is below FV. */
-	batt = power_supply_get_by_name("battery");
+	batt = power_supply_get_by_name("qcom-battery");
 	if (!batt)
 		goto retry;
 	rc = power_supply_get_property(batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
