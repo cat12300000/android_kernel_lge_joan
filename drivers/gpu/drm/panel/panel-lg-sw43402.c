@@ -42,10 +42,11 @@
  * Android's doze brightness lands on the bottom of the user curve (DBV ~32
  * here), which is unreadable for an always-on display. The only time the SoC
  * enters system suspend with the panel still prepared is AOD
- * (STATE_DOZE_SUSPEND), so raise the DBV there. The next brightness write
+ * (STATE_DOZE_SUSPEND), so raise the DBV there (149 = brightness 120 on
+ * the blmap curve, chosen on the phone). The next brightness write
  * from userspace (leaving doze) drops the boost. 0 disables it.
  */
-static unsigned int aod_dbv = 80;
+static unsigned int aod_dbv = 149;
 module_param(aod_dbv, uint, 0644);
 MODULE_PARM_DESC(aod_dbv, "Panel DBV used while AOD keeps the panel lit in suspend (0 = off)");
 
