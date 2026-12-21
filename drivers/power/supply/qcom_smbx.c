@@ -413,7 +413,6 @@ struct smb_chip {
 
 	struct delayed_work status_change_work;
 	struct delayed_work step_chg_work;
-	struct delayed_work bat_ov_work;
 	int cable_irq;
 	int dc_irq;
 	bool wakeup_enabled;
@@ -497,6 +496,35 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 	return 0;
 }
 
+/*
+ * LG's smb-lib ignores BAT_OV unless the fuel gauge puts the battery at least
+ * 40 mV above the float voltage: on joan the bit also sets near full charge.
+ */
+static bool smb_bat_ov_confirmed(struct smb_chip *chip)
+{
+	union power_supply_propval vbat;
+	struct power_supply *batt;
+	unsigned int fv_sel;
+	int fv_uv, rc;
+
+	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv_sel);
+	if (rc < 0)
+		return true;
+	fv_uv = SMB2_FLOAT_VOLTAGE_MIN_UV +
+		(fv_sel & FLOAT_VOLTAGE_SETTING_MASK) * SMB2_FLOAT_VOLTAGE_STEP_UV;
+
+	batt = power_supply_get_by_name("qcom-battery");
+	if (!batt)
+		return true;
+	rc = power_supply_get_property(batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+				       &vbat);
+	power_supply_put(batt);
+	if (rc < 0 || vbat.intval <= 0)
+		return true;
+
+	return vbat.intval >= fv_uv + 40000;
+}
+
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
 	unsigned char stat[2];
@@ -526,7 +554,13 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat[1] & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+	/*
+	 * On joan BAT_OV stays set while the charger keeps charging (STATUS_1
+	 * in fast charge, current flowing). LG's smb-lib ignores it for the
+	 * status; only a confirmed overvoltage reads as not charging here.
+	 */
+	if ((stat[1] & CHARGER_ERROR_STATUS_BAT_OV_BIT) &&
+	    smb_bat_ov_confirmed(chip)) {
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return 0;
 	}
@@ -660,35 +694,6 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 	return iio_read_channel_processed(chan, val);
 }
 
-/*
- * LG's smb-lib ignores BAT_OV unless the fuel gauge puts the battery at least
- * 40 mV above the float voltage: on joan the bit also sets near full charge.
- */
-static bool smb_bat_ov_confirmed(struct smb_chip *chip)
-{
-	union power_supply_propval vbat;
-	struct power_supply *batt;
-	unsigned int fv_sel;
-	int fv_uv, rc;
-
-	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv_sel);
-	if (rc < 0)
-		return true;
-	fv_uv = SMB2_FLOAT_VOLTAGE_MIN_UV +
-		(fv_sel & FLOAT_VOLTAGE_SETTING_MASK) * SMB2_FLOAT_VOLTAGE_STEP_UV;
-
-	batt = power_supply_get_by_name("qcom-battery");
-	if (!batt)
-		return true;
-	rc = power_supply_get_property(batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
-				       &vbat);
-	power_supply_put(batt);
-	if (rc < 0 || vbat.intval <= 0)
-		return true;
-
-	return vbat.intval >= fv_uv + 40000;
-}
-
 static int smb_get_prop_health(struct smb_chip *chip, int *val)
 {
 	int rc;
@@ -783,61 +788,6 @@ static int smb_property_is_writable(struct power_supply *psy,
 	}
 }
 
-/*
- * BAT_OV latches. On joan it trips at boot, before probe has raised the
- * float voltage from the bootloader's value to 4.4 V, and with BAT_OV_ECC
- * clear the charger then stays off ("connected, not charging") for good.
- * Once the battery is back under the float voltage, cycle the enable
- * command to restart charging. A real overvoltage re-latches at once, and
- * the hardware protection stays active throughout.
- */
-#define SMB_BAT_OV_RETRY_MS	30000
-
-static void smb_bat_ov_work(struct work_struct *work)
-{
-	struct smb_chip *chip = container_of(work, struct smb_chip,
-					     bat_ov_work.work);
-	union power_supply_propval vbat;
-	struct power_supply *batt;
-	unsigned int status, fv_sel;
-	int fv_uv, rc;
-
-	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
-			 &status);
-	if (rc < 0 || !(status & CHARGER_ERROR_STATUS_BAT_OV_BIT))
-		return;
-
-	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv_sel);
-	if (rc < 0)
-		goto retry;
-	fv_uv = SMB2_FLOAT_VOLTAGE_MIN_UV +
-		(fv_sel & FLOAT_VOLTAGE_SETTING_MASK) * SMB2_FLOAT_VOLTAGE_STEP_UV;
-
-	/* Only restart when the fuel gauge confirms the battery is below FV. */
-	batt = power_supply_get_by_name("qcom-battery");
-	if (!batt)
-		goto retry;
-	rc = power_supply_get_property(batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
-				       &vbat);
-	power_supply_put(batt);
-	if (rc < 0 || vbat.intval <= 0 || vbat.intval >= fv_uv - 5000)
-		goto retry;
-
-	dev_info(chip->dev, "battery at %d uV, under float %d uV: clearing latched overvoltage\n",
-		 vbat.intval, fv_uv);
-	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-			   CHARGING_ENABLE_CMD_BIT, 0);
-	usleep_range(5000, 6000);
-	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-			   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
-	power_supply_changed(chip->chg_psy);
-
-retry:
-	/* Check again later; the next IRQ edge also reschedules. */
-	schedule_delayed_work(&chip->bat_ov_work,
-			      msecs_to_jiffies(SMB_BAT_OV_RETRY_MS));
-}
-
 static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 {
 	struct smb_chip *chip = data;
@@ -852,10 +802,8 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 	}
 
 	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
-		/* The hardware stops charging automatically */
-		dev_err(chip->dev, "battery overvoltage detected\n");
-		mod_delayed_work(system_wq, &chip->bat_ov_work,
-				 msecs_to_jiffies(SMB_BAT_OV_RETRY_MS));
+		/* On joan this also sets near FV while charging continues. */
+		dev_warn_ratelimited(chip->dev, "battery overvoltage detected\n");
 	}
 
 	power_supply_changed(chip->chg_psy);
@@ -1338,12 +1286,6 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init step charge work\n");
 
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->bat_ov_work,
-					  smb_bat_ov_work);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to init battery OV work\n");
-
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX)) {
 		float_voltage_uv =
@@ -1392,8 +1334,6 @@ skip_float_voltage:
 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
 	if (rc < 0)
 		return rc;
-	/* An OV latched before probe raised the float voltage raises no edge. */
-	schedule_delayed_work(&chip->bat_ov_work, msecs_to_jiffies(10000));
 
 	rc = smb_init_irq(chip, &chip->cable_irq, "usb-plugin",
 			   smb_handle_usb_plugin);
