@@ -660,6 +660,35 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 	return iio_read_channel_processed(chan, val);
 }
 
+/*
+ * LG's smb-lib ignores BAT_OV unless the fuel gauge puts the battery at least
+ * 40 mV above the float voltage: on joan the bit also sets near full charge.
+ */
+static bool smb_bat_ov_confirmed(struct smb_chip *chip)
+{
+	union power_supply_propval vbat;
+	struct power_supply *batt;
+	unsigned int fv_sel;
+	int fv_uv, rc;
+
+	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv_sel);
+	if (rc < 0)
+		return true;
+	fv_uv = SMB2_FLOAT_VOLTAGE_MIN_UV +
+		(fv_sel & FLOAT_VOLTAGE_SETTING_MASK) * SMB2_FLOAT_VOLTAGE_STEP_UV;
+
+	batt = power_supply_get_by_name("qcom-battery");
+	if (!batt)
+		return true;
+	rc = power_supply_get_property(batt, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+				       &vbat);
+	power_supply_put(batt);
+	if (rc < 0 || vbat.intval <= 0)
+		return true;
+
+	return vbat.intval >= fv_uv + 40000;
+}
+
 static int smb_get_prop_health(struct smb_chip *chip, int *val)
 {
 	int rc;
@@ -672,7 +701,8 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT)
+	if ((stat & CHARGER_ERROR_STATUS_BAT_OV_BIT) &&
+	    smb_bat_ov_confirmed(chip))
 		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 	else if (stat & BAT_TEMP_STATUS_TOO_COLD_BIT)
 		*val = POWER_SUPPLY_HEALTH_COLD;
@@ -825,7 +855,7 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 		/* The hardware stops charging automatically */
 		dev_err(chip->dev, "battery overvoltage detected\n");
 		mod_delayed_work(system_wq, &chip->bat_ov_work,
-				 msecs_to_jiffies(5000));
+				 msecs_to_jiffies(SMB_BAT_OV_RETRY_MS));
 	}
 
 	power_supply_changed(chip->chg_psy);
@@ -939,25 +969,15 @@ static const struct smb_init_register smb_init_seq[] = {
 	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
 		 HVDCP_EN_BIT },
 	/*
-	 * Match downstream defaults
-	 * CHG_EN_SRC_BIT - charger enable is controlled by software
-	 * CHG_EN_POLARITY_BIT - polarity of charge enable pin when in HW control
-	 *                       pulled low on OnePlus 6 and SHIFT6mq
-	 * PRETOFAST_TRANSITION_CFG_BIT -
-	 * BAT_OV_ECC_BIT -
-	 * I_TERM_BIT - Current termination ?? 0 = enabled
-	 * AUTO_RECHG_BIT - Enable automatic recharge when battery is full
-	 *                  0 = enabled
-	 * EN_ANALOG_DROP_IN_VBATT_BIT
-	 * CHARGER_INHIBIT_BIT - Inhibit charging based on battery voltage
-	 *                       instead of ??
+	 * Charge enable is software controlled, active high. This is all LG's
+	 * qpnp-smb2 (LineageOS 22.2 joan kernel) writes here: BAT_OV_ECC,
+	 * termination, recharge, inhibit and the analog VBATT drop compensation
+	 * keep the bootloader's values. Forcing them (as the OnePlus 6 table did)
+	 * left joan's BAT_OV latched as soon as charging restarted near full.
 	 */
 	{ .addr = CHGR_CFG2,
-	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT |
-		  PRETOFAST_TRANSITION_CFG_BIT | BAT_OV_ECC_BIT | I_TERM_BIT |
-		  AUTO_RECHG_BIT | EN_ANALOG_DROP_IN_VBATT_BIT |
-		  CHARGER_INHIBIT_BIT,
-	  .val = CHARGER_INHIBIT_BIT },
+	  .mask = CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT,
+	  .val = 0 },
 	/*
 	 * Set the enable command only once CHGR_CFG2 has selected software
 	 * control, or a charger its watchdog has disabled stays disabled.
