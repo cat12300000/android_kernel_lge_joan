@@ -44,11 +44,27 @@
 /*
  * Contrast AF sweeps the lens in large jumps. Driving each jump in one DAC
  * write slams the barrel against its travel and is audible as a tick or
- * buzz, so long moves are split into slew_step increments. 0 disables it.
+ * buzz, so long moves are split into slew_step increments, slew_delay_us
+ * apart. Steps 0.6 ms apart made a ~1.6 kHz pulse train that was itself
+ * audible; LG's damping steps are milliseconds apart. 0 disables slewing.
  */
-static unsigned int slew_step = 40;
+static unsigned int slew_step = 24;
 module_param(slew_step, uint, 0644);
 MODULE_PARM_DESC(slew_step, "Largest focus DAC change per write (0 = jump directly)");
+
+static unsigned int slew_delay_us = 2000;
+module_param(slew_delay_us, uint, 0644);
+MODULE_PARM_DESC(slew_delay_us, "Delay between slew steps in microseconds (100-20000)");
+
+/*
+ * Optical image stabilisation, as LG's HAL sets it through
+ * lgit_imx351_rohm_ois_mode(): 0 keeps the lens centred only (no OIS),
+ * 1 is LG's still mode (0x63, "improving drift"), 2 its video mode (0x61).
+ * Applied when the controller is next initialised (camera open).
+ */
+static unsigned int ois_mode = 1;
+module_param(ois_mode, uint, 0644);
+MODULE_PARM_DESC(ois_mode, "OIS: 0 = centring only, 1 = still, 2 = video");
 
 /* controller registers, 16-bit addresses */
 #define BU24235_OIS_START_DL	0xf010
@@ -56,6 +72,12 @@ MODULE_PARM_DESC(slew_step, "Largest focus DAC change per write (0 = jump direct
 #define BU24235_CHECKSUM	0xf008
 #define BU24235_STATUS		0x6024
 #define BU24235_OIS_CTRL	0x6020
+#define BU24235_OIS_MODE	0x6021
+#define BU24235_OIS_CTRL_STANDBY	0x00
+#define BU24235_OIS_CTRL_CENTRE	0x01
+#define BU24235_OIS_CTRL_ON		0x02
+#define BU24235_OIS_MODE_STILL	0x63
+#define BU24235_OIS_MODE_VIDEO	0x61
 #define BU24235_VCM_STATUS	0x6023
 #define BU24235_VCM_INIT	0x60f1
 #define BU24235_VCM_DAC		0x612e
@@ -397,6 +419,48 @@ static int bu24235_init_cmd(struct bu24235_device *bu24235, u16 cal_ver)
 	return ret;
 }
 
+/*
+ * Turn stabilisation on, as LG's ois_mode() does: mode first, 10 ms, then
+ * OIS on. A failure only leaves the lens centred, so focus keeps working.
+ */
+static void bu24235_ois_enable(struct bu24235_device *bu24235)
+{
+	struct i2c_client *client = bu24235->client;
+	unsigned int mode = READ_ONCE(ois_mode);
+	int ret;
+
+	if (mode != 1 && mode != 2)
+		return;
+
+	ret = bu24235_write_u8(client, BU24235_OIS_MODE,
+			       mode == 2 ? BU24235_OIS_MODE_VIDEO :
+					   BU24235_OIS_MODE_STILL);
+	if (!ret) {
+		usleep_range(10000, 10100);
+		ret = bu24235_write_u8(client, BU24235_OIS_CTRL,
+				       BU24235_OIS_CTRL_ON);
+	}
+	if (!ret)
+		ret = bu24235_poll_ready(client);
+	if (ret) {
+		dev_warn(&client->dev, "OIS enable failed (%d), lens centred\n",
+			 ret);
+		bu24235_write_u8(client, BU24235_OIS_CTRL,
+				 BU24235_OIS_CTRL_CENTRE);
+	}
+}
+
+/* LG's ois_off(): centre the OIS lens, then standby, before power drops. */
+static void bu24235_ois_standby(struct bu24235_device *bu24235)
+{
+	struct i2c_client *client = bu24235->client;
+
+	if (bu24235_write_u8(client, BU24235_OIS_CTRL, BU24235_OIS_CTRL_CENTRE))
+		return;
+	bu24235_poll_ready(client);
+	bu24235_write_u8(client, BU24235_OIS_CTRL, BU24235_OIS_CTRL_STANDBY);
+}
+
 static int bu24235_power_on(struct bu24235_device *bu24235)
 {
 	struct device *dev = &bu24235->client->dev;
@@ -499,6 +563,8 @@ static int bu24235_init(struct bu24235_device *bu24235)
 	if (ret)
 		return ret;
 
+	bu24235_ois_enable(bu24235);
+
 	bu24235->init_done = true;
 	dev_info(&client->dev, "ready, calibration 0x%02x%02x\n",
 		 cal_ver[0], cal_ver[1]);
@@ -510,6 +576,7 @@ static int bu24235_init(struct bu24235_device *bu24235)
 static int bu24235_move(struct bu24235_device *bu24235, s16 target)
 {
 	int step = min_t(unsigned int, READ_ONCE(slew_step), 1024);
+	unsigned int delay;
 	int ret;
 
 	if (step && bu24235->dac_known) {
@@ -522,7 +589,9 @@ static int bu24235_move(struct bu24235_device *bu24235, s16 target)
 			if (ret)
 				goto unknown;
 			bu24235->dac = next;
-			usleep_range(500, 700);
+			delay = clamp_t(unsigned int, READ_ONCE(slew_delay_us),
+					100, 20000);
+			usleep_range(delay, delay + delay / 4);
 		}
 	}
 
@@ -606,8 +675,11 @@ static int bu24235_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	 */
 	mutex_lock(&bu24235->mutex);
 	if (atomic_read(&sd->dev->power.usage_count) <= 1 &&
-	    bu24235->powered && bu24235->init_done && bu24235->dac_known)
-		bu24235_move(bu24235, BU24235_PARK_DAC);
+	    bu24235->powered && bu24235->init_done) {
+		if (bu24235->dac_known)
+			bu24235_move(bu24235, BU24235_PARK_DAC);
+		bu24235_ois_standby(bu24235);
+	}
 	mutex_unlock(&bu24235->mutex);
 
 	pm_runtime_put_autosuspend(sd->dev);
