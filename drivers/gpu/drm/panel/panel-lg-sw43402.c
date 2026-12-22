@@ -43,8 +43,9 @@
  * here), which is unreadable for an always-on display. The only time the SoC
  * enters system suspend with the panel still prepared is AOD
  * (STATE_DOZE_SUSPEND), so raise the DBV there (149 = brightness 120 on
- * the blmap curve, chosen on the phone). The next brightness write
- * from userspace (leaving doze) drops the boost. 0 disables it.
+ * the blmap curve, chosen on the phone). The boost survives resume, so AOD
+ * does not flash on every wakeup; the next brightness write from userspace
+ * (leaving doze) drops it. 0 disables it.
  */
 static unsigned int aod_dbv = 149;
 module_param(aod_dbv, uint, 0644);
@@ -64,6 +65,8 @@ struct sw43402_panel {
 	struct notifier_block pm_nb;
 	bool in_system_suspend;
 	bool self_refresh;
+	/* Backlight level the AOD boost replaced, 0 if not boosted */
+	unsigned int boosted_level;
 };
 
 static inline struct sw43402_panel *to_sw43402(struct drm_panel *panel)
@@ -457,8 +460,10 @@ static void sw43402_aod_boost(struct sw43402_panel *ctx)
 	if (ctx->base.prepared && brightness &&
 	    sw43402_blmap[min_t(unsigned int, brightness, 255)] < limit) {
 		dbv = min_t(unsigned int, limit, SW43402_DBV_MAX);
-		mipi_dsi_dcs_write(ctx->link, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
-				   &dbv, sizeof(dbv));
+		if (mipi_dsi_dcs_write(ctx->link,
+				       MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+				       &dbv, sizeof(dbv)) >= 0)
+			ctx->boosted_level = brightness;
 	}
 	mutex_unlock(&bl->update_lock);
 }
@@ -476,6 +481,16 @@ static int sw43402_backlight_update_status(struct backlight_device *bl)
 	 */
 	if (ctx->in_system_suspend && !brightness)
 		return 0;
+
+	/*
+	 * drm_panel_enable() replays the stored level on resume. The panel
+	 * stayed lit at the AOD DBV, so writing the dim doze level here would
+	 * flash on every wakeup. A changed level still goes through.
+	 */
+	if (ctx->in_system_suspend && brightness == ctx->boosted_level)
+		return 0;
+
+	ctx->boosted_level = 0;
 
 	/* No link yet; drm_panel_enable() sends the stored level */
 	if (!ctx->base.prepared)
