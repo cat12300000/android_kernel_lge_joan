@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
 #include <linux/suspend.h>
 
@@ -51,6 +52,17 @@ static unsigned int aod_dbv = 149;
 module_param(aod_dbv, uint, 0644);
 MODULE_PARM_DESC(aod_dbv, "Panel DBV used while AOD keeps the panel lit in suspend (0 = off)");
 
+/*
+ * CPU retention takes 200 to 500 us to leave on this SoC. A frame passes
+ * through many threads, and these delays add up to missed frames: with
+ * retention, 10 to 20 % of Android's frames were late, without it 1 to 7 %.
+ * Keep the CPUs out of it while the screen is on, but not in system suspend:
+ * s2idle needs it.
+ */
+static unsigned int cpu_latency_us = 100;
+module_param(cpu_latency_us, uint, 0644);
+MODULE_PARM_DESC(cpu_latency_us, "CPU wakeup latency limit while the screen is on, applied at the next screen on or resume (0 = none)");
+
 static const struct regulator_bulk_data sw43402_supplies[] = {
 	{ .supply = "vddio" },	/* 1.8 V, board gpio-enabled */
 	{ .supply = "vpnl" },	/* panel rail, board gpio-enabled */
@@ -67,6 +79,8 @@ struct sw43402_panel {
 	bool self_refresh;
 	/* Backlight level the AOD boost replaced, 0 if not boosted */
 	unsigned int boosted_level;
+	struct pm_qos_request latency_req;
+	bool panel_on;
 };
 
 static inline struct sw43402_panel *to_sw43402(struct drm_panel *panel)
@@ -116,6 +130,16 @@ static void sw43402_reset(struct sw43402_panel *ctx)
 
 static void sw43402_aod_boost(struct sw43402_panel *ctx);
 
+static void sw43402_update_latency(struct sw43402_panel *ctx)
+{
+	unsigned int limit = READ_ONCE(cpu_latency_us);
+	bool active = ctx->panel_on && !ctx->in_system_suspend && limit;
+
+	cpu_latency_qos_update_request(&ctx->latency_req,
+				       active ? min_t(unsigned int, limit, INT_MAX) :
+						PM_QOS_DEFAULT_VALUE);
+}
+
 static int sw43402_pm_notifier(struct notifier_block *nb,
 			       unsigned long action, void *data)
 {
@@ -125,9 +149,11 @@ static int sw43402_pm_notifier(struct notifier_block *nb,
 	case PM_SUSPEND_PREPARE:
 		sw43402_aod_boost(ctx);
 		ctx->in_system_suspend = true;
+		sw43402_update_latency(ctx);
 		break;
 	case PM_POST_SUSPEND:
 		ctx->in_system_suspend = false;
+		sw43402_update_latency(ctx);
 		break;
 	default:
 		break;
@@ -246,6 +272,9 @@ static int sw43402_prepare(struct drm_panel *panel)
 		regulator_bulk_disable(ARRAY_SIZE(sw43402_supplies),
 				       ctx->supplies);
 
+	ctx->panel_on = !dsi_ctx.accum_err;
+	sw43402_update_latency(ctx);
+
 	return dsi_ctx.accum_err;
 }
 
@@ -265,6 +294,9 @@ static int sw43402_unprepare(struct drm_panel *panel)
 		ctx->self_refresh = true;
 		return 0;
 	}
+
+	ctx->panel_on = false;
+	sw43402_update_latency(ctx);
 
 	/*
 	 * LG OLED ELVSS shutdown-prep sequence, byte-faithful to the
@@ -579,10 +611,14 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	cpu_latency_qos_add_request(&ctx->latency_req, PM_QOS_DEFAULT_VALUE);
+
 	ctx->pm_nb.notifier_call = sw43402_pm_notifier;
 	ret = register_pm_notifier(&ctx->pm_nb);
-	if (ret)
+	if (ret) {
+		cpu_latency_qos_remove_request(&ctx->latency_req);
 		return dev_err_probe(dev, ret, "Failed to register PM notifier\n");
+	}
 
 	drm_panel_add(&ctx->base);
 
@@ -590,6 +626,7 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0) {
 		drm_panel_remove(&ctx->base);
 		unregister_pm_notifier(&ctx->pm_nb);
+		cpu_latency_qos_remove_request(&ctx->latency_req);
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
@@ -607,6 +644,7 @@ static void sw43402_remove(struct mipi_dsi_device *dsi)
 
 	drm_panel_remove(&ctx->base);
 	unregister_pm_notifier(&ctx->pm_nb);
+	cpu_latency_qos_remove_request(&ctx->latency_req);
 }
 
 static const struct of_device_id sw43402_of_match[] = {

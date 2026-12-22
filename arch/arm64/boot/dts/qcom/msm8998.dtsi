@@ -1253,9 +1253,10 @@
 				idle-state-name = "little-retention";
 				/* CPU Retention (C2D), L2 Active */
 				arm,psci-suspend-param = <0x00000002>;
+				/* Measured on joan: wakeup 200 to 350 us later than WFI */
 				entry-latency-us = <81>;
-				exit-latency-us = <86>;
-				min-residency-us = <504>;
+				exit-latency-us = <350>;
+				min-residency-us = <3000>;
 			};
 
 			little_cpu_sleep_1: cpu-sleep-0-1 {
@@ -1275,8 +1276,8 @@
 				/* CPU Retention (C2D), L2 Active */
 				arm,psci-suspend-param = <0x00000002>;
 				entry-latency-us = <79>;
-				exit-latency-us = <82>;
-				min-residency-us = <1302>;
+				exit-latency-us = <400>;
+				min-residency-us = <3000>;
 			};
 
 			big_cpu_sleep_1: cpu-sleep-1-1 {
