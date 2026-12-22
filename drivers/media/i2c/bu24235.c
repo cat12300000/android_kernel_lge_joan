@@ -679,6 +679,14 @@ static int bu24235_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		if (bu24235->dac_known)
 			bu24235_move(bu24235, BU24235_PARK_DAC);
 		bu24235_ois_standby(bu24235);
+		/*
+		 * A controller in standby stores new positions but does not
+		 * move the lens. Power off now instead of at autosuspend, so
+		 * that a reopen within the delay initializes it again.
+		 */
+		if (bu24235_power_off(bu24235))
+			dev_warn(&bu24235->client->dev,
+				 "failed to power off on close\n");
 	}
 	mutex_unlock(&bu24235->mutex);
 
