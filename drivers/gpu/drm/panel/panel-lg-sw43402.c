@@ -181,13 +181,20 @@ static int sw43402_prepare(struct drm_panel *panel)
 
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_TEAR_ON);
 
-		ctx->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		/*
+		 * As downstream: PPS in low-power mode, time to take it, and
+		 * no COMPRESSION_MODE, which can select the panel's OTP PPS
+		 * over the uploaded one. Then reset the write window, or the
+		 * panel can ignore new frames and keep showing the AOD image.
+		 */
 		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 		mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
-		ctx->link->mode_flags |= MIPI_DSI_MODE_LPM;
+		mipi_dsi_msleep(&dsi_ctx, 10);
 
-		mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
-						    MIPI_DSI_COMPRESSION_DSC, 0);
+		mipi_dsi_dcs_set_column_address_multi(&dsi_ctx, 0,
+						      ctx->dsc.pic_width - 1);
+		mipi_dsi_dcs_set_page_address_multi(&dsi_ctx, 0,
+						    ctx->dsc.pic_height - 1);
 		return dsi_ctx.accum_err;
 	}
 
