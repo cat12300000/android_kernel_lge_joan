@@ -665,6 +665,17 @@ static void smb_status_change_work(struct work_struct *work)
 	if (chip->usb_icl_ua && charger_type != POWER_SUPPLY_USB_TYPE_SDP)
 		current_ua = chip->usb_icl_ua;
 
+	/*
+	 * As downstream: on a PC port the 500 mA limit comes from
+	 * USBIN_ICL_OPTIONS, so the override after APSD has to be off.
+	 */
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+				ICL_OVERRIDE_AFTER_APSD_BIT,
+				charger_type == POWER_SUPPLY_USB_TYPE_SDP ?
+				0 : ICL_OVERRIDE_AFTER_APSD_BIT);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't set ICL override: %d\n", rc);
+
 	/* Do not stomp an active USB-PD negotiated ICL override */
 	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &charger_type) ||
 	    !(charger_type & ICL_OVERRIDE_LATCH_BIT))
