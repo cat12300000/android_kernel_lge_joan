@@ -3147,6 +3147,21 @@ static void ath10k_htt_rx_delba(struct ath10k *ar, struct htt_resp *resp)
 	spin_unlock_bh(&ar->data_lock);
 }
 
+static bool ath10k_htt_rx_amsdu_has_first(struct ath10k_hw_params *hw,
+					  struct sk_buff_head *amsdu)
+{
+	struct sk_buff *msdu = skb_peek(amsdu);
+	struct rx_msdu_end_common *msdu_end;
+	struct htt_rx_desc *rxd;
+
+	rxd = HTT_RX_BUF_TO_RX_DESC(hw, (void *)msdu->data -
+				    hw->rx_desc_ops->rx_desc_size);
+	msdu_end = ath10k_htt_rx_desc_get_msdu_end(hw, rxd);
+
+	return !!(msdu_end->info0 &
+		  __cpu_to_le32(RX_MSDU_END_INFO0_FIRST_MSDU));
+}
+
 static int ath10k_htt_rx_extract_amsdu(struct ath10k_hw_params *hw,
 				       struct sk_buff_head *list,
 				       struct sk_buff_head *amsdu)
@@ -3259,6 +3274,11 @@ static void ath10k_htt_rx_h_rx_offload(struct ath10k *ar,
 
 static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 {
+	/* Kept here rather than in struct ath10k_htt: that layout is shared with
+	 * the prebuilt ath10k_snoc module. There is one radio, and the caller
+	 * holds rx_ring.lock.
+	 */
+	static bool resync;
 	struct ath10k_htt *htt = &ar->htt;
 	struct htt_resp *resp = (void *)skb->data;
 	struct ieee80211_rx_status *status = &htt->rx_status;
@@ -3326,6 +3346,18 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 		ret = ath10k_htt_rx_extract_amsdu(&ar->hw_params, &list, &amsdu);
 		switch (ret) {
 		case 0:
+			/* The tail of an A-MSDU whose start was dropped below
+			 * must not be handled as a frame of its own.
+			 */
+			if (resync) {
+				resync = false;
+				if (!ath10k_htt_rx_amsdu_has_first(&ar->hw_params,
+								   &amsdu)) {
+					__skb_queue_purge(&amsdu);
+					break;
+				}
+			}
+
 			/* Note: The in-order indication may report interleaved
 			 * frames from different PPDUs meaning reported rx rate
 			 * to mac80211 isn't accurate/reliable. It's still
@@ -3339,7 +3371,19 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 			ath10k_htt_rx_h_enqueue(ar, &amsdu, status);
 			break;
 		case -EAGAIN:
-			fallthrough;
+			/* The indication ended without a last MSDU. Its buffers
+			 * were already looked up by paddr and taken off the
+			 * ring, so the ring is still in sync: drop the
+			 * incomplete A-MSDU instead of restarting the firmware,
+			 * which costs about 30 seconds of connectivity.
+			 */
+			if (net_ratelimit())
+				ath10k_warn(ar, "dropping incomplete amsdu, %u msdus\n",
+					    skb_queue_len(&list));
+			__skb_queue_purge(&list);
+			resync = true;
+			ret = 0;
+			break;
 		default:
 			/* Should not happen. */
 			ath10k_warn(ar, "failed to extract amsdu: %d\n", ret);
