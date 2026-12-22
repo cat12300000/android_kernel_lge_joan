@@ -2512,7 +2512,7 @@ int ath10k_wmi_event_mgmt_tx_bundle_compl(struct ath10k *ar, struct sk_buff *skb
 	for (i = 0; i < num_reports; i++) {
 		memset(&param, 0, sizeof(struct mgmt_tx_compl_params));
 		param.desc_id = __le32_to_cpu(arg.desc_ids[i]);
-		param.status = __le32_to_cpu(arg.desc_ids[i]);
+		param.status = __le32_to_cpu(arg.status[i]);
 
 		if (test_bit(WMI_SERVICE_TX_DATA_ACK_RSSI, ar->wmi.svc_map))
 			param.ack_rssi = __le32_to_cpu(arg.ack_rssi[i]);
@@ -2635,12 +2635,11 @@ int ath10k_wmi_event_mgmt_rx(struct ath10k *ar, struct sk_buff *skb)
 		}
 	}
 
-	if (ieee80211_is_beacon(hdr->frame_control))
-		ath10k_mac_handle_beacon(ar, skb);
-
 	if (ieee80211_is_beacon(hdr->frame_control) ||
-	    ieee80211_is_probe_resp(hdr->frame_control))
+	    ieee80211_is_probe_resp(hdr->frame_control)) {
+		ath10k_mac_handle_beacon(ar, skb);
 		status->boottime_ns = ktime_get_boottime_ns();
+	}
 
 	ath10k_dbg(ar, ATH10K_DBG_MGMT,
 		   "event mgmt rx skb %p len %d ftype %02x stype %02x\n",
@@ -9514,6 +9513,58 @@ static const struct wmi_ops wmi_10_4_ops = {
 	.gen_gpio_output = ath10k_wmi_op_gen_gpio_output,
 };
 
+/* Kept out of struct ath10k, whose layout is shared with the prebuilt
+ * ath10k_snoc module. There is one radio.
+ */
+static struct ath10k *ath10k_wmi_mgmt_tx_ar;
+
+static void ath10k_wmi_mgmt_tx_timeout_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ath10k_wmi_mgmt_tx_work,
+			    ath10k_wmi_mgmt_tx_timeout_work);
+
+void ath10k_wmi_mgmt_tx_watch(struct ath10k *ar)
+{
+	schedule_delayed_work(&ath10k_wmi_mgmt_tx_work,
+			      ATH10K_MGMT_TX_TIMEOUT_HZ);
+}
+
+void ath10k_wmi_mgmt_tx_unwatch(struct ath10k *ar)
+{
+	cancel_delayed_work_sync(&ath10k_wmi_mgmt_tx_work);
+}
+
+static void ath10k_wmi_mgmt_tx_timeout_work(struct work_struct *work)
+{
+	struct ath10k *ar = ath10k_wmi_mgmt_tx_ar;
+	struct ath10k_mgmt_tx_pkt_addr *pkt_addr;
+	int id, total = 0, stuck = 0;
+
+	spin_lock_bh(&ar->data_lock);
+	if (READ_ONCE(ar->state) != ATH10K_STATE_ON ||
+	    test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
+		spin_unlock_bh(&ar->data_lock);
+		return;
+	}
+
+	idr_for_each_entry(&ar->wmi.mgmt_pending_tx, pkt_addr, id) {
+		total++;
+		if (time_after_eq(jiffies,
+				  pkt_addr->tx_time + ATH10K_MGMT_TX_TIMEOUT_HZ))
+			stuck++;
+	}
+	spin_unlock_bh(&ar->data_lock);
+
+	if (stuck >= ATH10K_MGMT_TX_STUCK_THRESHOLD) {
+		ath10k_warn(ar,
+			    "mgmt tx wedged (%d/%d pending frames > %us without completion), triggering hw restart\n",
+			    stuck, total,
+			    (unsigned int)(ATH10K_MGMT_TX_TIMEOUT_HZ / HZ));
+		ath10k_core_start_recovery(ar);
+	} else if (total > 0) {
+		schedule_delayed_work(&ath10k_wmi_mgmt_tx_work, 2 * HZ);
+	}
+}
+
 int ath10k_wmi_attach(struct ath10k *ar)
 {
 	switch (ar->running_fw->fw_file.wmi_op_version) {
@@ -9585,6 +9636,7 @@ int ath10k_wmi_attach(struct ath10k *ar)
 	if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
 		     ar->running_fw->fw_file.fw_features)) {
 		idr_init(&ar->wmi.mgmt_pending_tx);
+		ath10k_wmi_mgmt_tx_ar = ar;
 	}
 
 	return 0;
@@ -9628,6 +9680,7 @@ void ath10k_wmi_detach(struct ath10k *ar)
 {
 	if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
 		     ar->running_fw->fw_file.fw_features)) {
+		ath10k_wmi_mgmt_tx_unwatch(ar);
 		spin_lock_bh(&ar->data_lock);
 		idr_for_each(&ar->wmi.mgmt_pending_tx,
 			     ath10k_wmi_mgmt_tx_clean_up_pending, ar);

@@ -11,6 +11,11 @@ struct ath10k_wow {
 	struct wiphy_wowlan_support wowlan_support;
 };
 
+/* Not in struct ath10k_wow: struct ath10k is shared with the prebuilt
+ * ath10k_snoc module. There is one radio.
+ */
+extern bool ath10k_wow_suspend_nack;
+
 #ifdef CONFIG_PM
 
 int ath10k_wow_init(struct ath10k *ar);

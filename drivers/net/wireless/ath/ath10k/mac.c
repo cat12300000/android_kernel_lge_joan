@@ -2001,6 +2001,8 @@ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
 			ps_timeout = ieee80211_tu_to_usec(
 				vif->bss_conf.beacon_int) / 1000;
 		}
+		if (ar->hw_rev == ATH10K_HW_WCN3990 && ps_timeout < 200)
+			ps_timeout = 200;
 
 		ret = ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id, param,
 						  ps_timeout);
@@ -2026,7 +2028,9 @@ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
 	return 0;
 }
 
-static int ath10k_mac_vif_disable_keepalive(struct ath10k_vif *arvif)
+int ath10k_mac_vif_set_keepalive(struct ath10k_vif *arvif,
+				 enum wmi_sta_keepalive_method method,
+				 u32 interval)
 {
 	struct ath10k *ar = arvif->ar;
 	struct wmi_sta_keepalive_arg arg = {};
@@ -2045,8 +2049,8 @@ static int ath10k_mac_vif_disable_keepalive(struct ath10k_vif *arvif)
 	 */
 	arg.vdev_id = arvif->vdev_id;
 	arg.enabled = 1;
-	arg.method = WMI_STA_KEEPALIVE_METHOD_NULL_FRAME;
-	arg.interval = WMI_STA_KEEPALIVE_INTERVAL_DISABLE;
+	arg.method = method;
+	arg.interval = interval;
 
 	ret = ath10k_wmi_sta_keepalive(ar, &arg);
 	if (ret) {
@@ -2056,6 +2060,13 @@ static int ath10k_mac_vif_disable_keepalive(struct ath10k_vif *arvif)
 	}
 
 	return 0;
+}
+
+static int ath10k_mac_vif_disable_keepalive(struct ath10k_vif *arvif)
+{
+	return ath10k_mac_vif_set_keepalive(arvif,
+					    WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+					    WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
 }
 
 static void ath10k_mac_vif_ap_csa_count_down(struct ath10k_vif *arvif)
@@ -5865,6 +5876,28 @@ static int ath10k_add_interface(struct ieee80211_hw *hw,
 				    arvif->vdev_id, ret);
 			goto err_peer_delete;
 		}
+
+		if (ar->hw_rev == ATH10K_HW_WCN3990) {
+			vdev_param = ar->wmi.vdev_param->bmiss_first_bcnt;
+			if (vdev_param != WMI_VDEV_PARAM_UNSUPPORTED) {
+				ret = ath10k_wmi_vdev_set_param(ar, arvif->vdev_id,
+								vdev_param,
+								ATH10K_STA_BMISS_FIRST_BCNT);
+				if (ret && ret != -EOPNOTSUPP)
+					ath10k_warn(ar, "failed to set bmiss_first_bcnt on vdev %i: %d\n",
+						    arvif->vdev_id, ret);
+			}
+
+			vdev_param = ar->wmi.vdev_param->bmiss_final_bcnt;
+			if (vdev_param != WMI_VDEV_PARAM_UNSUPPORTED) {
+				ret = ath10k_wmi_vdev_set_param(ar, arvif->vdev_id,
+								vdev_param,
+								ATH10K_STA_BMISS_FINAL_BCNT);
+				if (ret && ret != -EOPNOTSUPP)
+					ath10k_warn(ar, "failed to set bmiss_final_bcnt on vdev %i: %d\n",
+						    arvif->vdev_id, ret);
+			}
+		}
 	}
 
 	ret = ath10k_mac_set_txbf_conf(arvif);
@@ -6508,6 +6541,18 @@ static int ath10k_hw_scan(struct ieee80211_hw *hw,
 				ATH10K_SCAN_CHANNEL_SWITCH_WMI_EVT_OVERHEAD) *
 				arg->n_channels, arg->max_scan_time);
 	} else {
+		/* Keep WCN3990 on the home channel long enough to catch at
+		 * least one beacon between foreign channel dwells and avoid
+		 * interrupting active data/ARP/NUD bursts during connected
+		 * background scans.
+		 */
+		if (ar->hw_rev == ATH10K_HW_WCN3990 &&
+		    ath10k_mac_is_connected(ar)) {
+			arg->dwell_time_active = 40;
+			arg->dwell_time_passive = 110;
+			arg->min_rest_time = 100;
+			arg->idle_time = 25;
+		}
 		scan_timeout = arg->max_scan_time;
 	}
 

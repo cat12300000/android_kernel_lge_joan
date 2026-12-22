@@ -117,7 +117,9 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan,
 		err = drv_suspend(local, wowlan);
 		if (err < 0) {
 			local->quiescing = false;
+			local->suspending = false;
 			local->wowlan = false;
+			mod_timer(&local->sta_cleanup, jiffies + 1);
 			if (ieee80211_hw_check(hw, AMPDU_AGGREGATION)) {
 				lockdep_assert_wiphy(local->hw.wiphy);
 				list_for_each_entry(sta,

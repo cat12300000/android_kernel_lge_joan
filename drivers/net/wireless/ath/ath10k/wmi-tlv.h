@@ -1646,6 +1646,7 @@ struct wmi_tlv {
 struct ath10k_mgmt_tx_pkt_addr {
 	void *vaddr;
 	dma_addr_t paddr;
+	unsigned long tx_time;
 };
 
 struct chan_info_params {

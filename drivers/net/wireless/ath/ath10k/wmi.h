@@ -6647,6 +6647,7 @@ enum wmi_sta_keepalive_method {
 };
 
 #define WMI_STA_KEEPALIVE_INTERVAL_DISABLE 0
+#define WMI_STA_KEEPALIVE_INTERVAL_DEFAULT 30
 
 /* Firmware crashes if keepalive interval exceeds this limit */
 #define WMI_STA_KEEPALIVE_INTERVAL_MAX_SECONDS 0xffff
@@ -7441,6 +7442,8 @@ struct ath10k_fw_stats_pdev;
 struct ath10k_fw_stats_peer;
 struct ath10k_fw_stats;
 
+void ath10k_wmi_mgmt_tx_watch(struct ath10k *ar);
+void ath10k_wmi_mgmt_tx_unwatch(struct ath10k *ar);
 int ath10k_wmi_attach(struct ath10k *ar);
 void ath10k_wmi_detach(struct ath10k *ar);
 void ath10k_wmi_free_host_mem(struct ath10k *ar);

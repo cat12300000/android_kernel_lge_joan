@@ -2614,6 +2614,8 @@ static void ath10k_core_restart(struct work_struct *work)
 		 * or if the crash happens during FW probing
 		 */
 		ath10k_warn(ar, "cannot restart a device that hasn't been started\n");
+		atomic_set(&ar->pending_recovery, 0);
+		complete(&ar->driver_recovery);
 		break;
 	case ATH10K_STATE_RESTARTING:
 		/* hw restart might be requested from multiple places */
@@ -2623,9 +2625,13 @@ static void ath10k_core_restart(struct work_struct *work)
 		fallthrough;
 	case ATH10K_STATE_WEDGED:
 		ath10k_warn(ar, "device is wedged, will not restart\n");
+		atomic_set(&ar->pending_recovery, 0);
+		complete(&ar->driver_recovery);
 		break;
 	case ATH10K_STATE_UTF:
 		ath10k_warn(ar, "firmware restart in UTF mode not supported\n");
+		atomic_set(&ar->pending_recovery, 0);
+		complete(&ar->driver_recovery);
 		break;
 	}
 
