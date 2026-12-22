@@ -832,9 +832,17 @@
 			regulator-max-microvolt = <1000000>;
 		};
 
+		/*
+		 * L5, L7, L17 and L25 feed the WCN3990. Downstream forces them
+		 * into high power mode through the chip's HW_EN pins, which
+		 * this driver cannot request. ath10k_snoc asks for no load
+		 * either, so ask for enough here to leave low power mode.
+		 */
 		vreg_l5a_0p8: l5 {
 			regulator-min-microvolt = <800000>;
 			regulator-max-microvolt = <800000>;
+			regulator-allow-set-load;
+			regulator-system-load = <100000>;
 		};
 
 		vreg_l6a_1p8: l6 {
@@ -845,6 +853,8 @@
 		vreg_l7a_1p8: l7 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+			regulator-system-load = <100000>;
 		};
 
 		vreg_l8a_1p2: l8 {
@@ -895,6 +905,8 @@
 		vreg_l17a_1p3: l17 {
 			regulator-min-microvolt = <1304000>;
 			regulator-max-microvolt = <1304000>;
+			regulator-allow-set-load;
+			regulator-system-load = <100000>;
 		};
 
 		vreg_l18a_2p7: l18 {
@@ -938,6 +950,8 @@
 		vreg_l25a_3p3: l25 {
 			regulator-min-microvolt = <3104000>;
 			regulator-max-microvolt = <3312000>;
+			regulator-allow-set-load;
+			regulator-system-load = <100000>;
 		};
 
 		vreg_l26a_1p2: l26 {
