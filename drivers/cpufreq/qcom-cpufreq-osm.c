@@ -16,8 +16,10 @@
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
+#include <linux/irq_work.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -269,6 +271,13 @@ struct qcom_cpufreq_data {
 	void __iomem *base;
 	struct resource *res;
 	const struct qcom_cpufreq_soc_data *soc_data;
+	struct cpufreq_policy *policy;
+	struct irq_work bw_irq_work;
+	struct work_struct bw_work;
+	struct mutex bw_lock;
+	u32 opp_bw_kbps[LUT_MAX_ENTRIES];
+	atomic_t target_bw_idx;
+	u32 applied_bw_kbps;
 };
 
 static const char * const cprh_pd_names[] = { "perf" };
@@ -343,6 +352,54 @@ static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 	return dev_pm_opp_enable(cpu_dev, freq_hz);
 }
 
+static void qcom_cpufreq_bw_irq_work(struct irq_work *irq_work)
+{
+	struct qcom_cpufreq_data *data = container_of(irq_work,
+						      struct qcom_cpufreq_data,
+						      bw_irq_work);
+
+	queue_work(system_highpri_wq, &data->bw_work);
+}
+
+static void qcom_cpufreq_bw_work(struct work_struct *work)
+{
+	struct qcom_cpufreq_data *data = container_of(work,
+						      struct qcom_cpufreq_data,
+						      bw_work);
+
+	mutex_lock(&data->bw_lock);
+	for (;;) {
+		int idx = atomic_read(&data->target_bw_idx);
+		unsigned long freq;
+		u32 want_bw;
+
+		if (idx < 0 || idx >= LUT_MAX_ENTRIES)
+			break;
+
+		want_bw = data->opp_bw_kbps[idx];
+		if (READ_ONCE(data->applied_bw_kbps) != want_bw) {
+			freq = data->policy->freq_table[idx].frequency;
+			if (freq == CPUFREQ_ENTRY_INVALID ||
+			    freq == CPUFREQ_TABLE_END)
+				break;
+
+			if (qcom_cpufreq_set_bw(data->policy, freq))
+				break;
+			WRITE_ONCE(data->applied_bw_kbps, want_bw);
+		}
+
+		/*
+		 * Publish applied_bw_kbps before re-reading target_bw_idx so
+		 * concurrent A->B->A fast_switch/target_index updates cannot
+		 * be missed.
+		 */
+		smp_mb();
+		if (atomic_read(&data->target_bw_idx) == idx)
+			break;
+	}
+	mutex_unlock(&data->bw_lock);
+}
+
 /**
  * qcom_cpufreq_hw_target_index() - Set frequency/voltage
  * @policy:   CPUFreq policy structure
@@ -363,8 +420,21 @@ static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 
 	writel_relaxed(index, data->base + soc_data->reg_perf_state);
 
-	if (icc_scaling_enabled)
-		qcom_cpufreq_set_bw(policy, freq);
+	if (icc_scaling_enabled && index < LUT_MAX_ENTRIES) {
+		int prev = atomic_xchg(&data->target_bw_idx, index);
+		u32 want_bw = data->opp_bw_kbps[index];
+
+		if (READ_ONCE(data->applied_bw_kbps) != want_bw ||
+		    (prev >= 0 && prev < LUT_MAX_ENTRIES &&
+		     data->opp_bw_kbps[prev] != want_bw)) {
+			mutex_lock(&data->bw_lock);
+			if (atomic_read(&data->target_bw_idx) == (int)index &&
+			    READ_ONCE(data->applied_bw_kbps) != want_bw &&
+			    !qcom_cpufreq_set_bw(policy, freq))
+				WRITE_ONCE(data->applied_bw_kbps, want_bw);
+			mutex_unlock(&data->bw_lock);
+		}
+	}
 
 	return 0;
 }
@@ -404,6 +474,22 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 
 	index = policy->cached_resolved_idx;
 	writel_relaxed(index, data->base + soc_data->reg_perf_state);
+
+	if (icc_scaling_enabled && index < LUT_MAX_ENTRIES) {
+		int prev = atomic_xchg(&data->target_bw_idx, index);
+		u32 want_bw = data->opp_bw_kbps[index];
+
+		if (READ_ONCE(data->applied_bw_kbps) != want_bw ||
+		    (prev >= 0 && prev < LUT_MAX_ENTRIES &&
+		     data->opp_bw_kbps[prev] != want_bw)) {
+			/*
+			 * fast_switch() runs under the scheduler's rq->lock;
+			 * queue_work() wakes a per-CPU kworker and would
+			 * self-deadlock on rq->lock, so bounce via irq_work.
+			 */
+			irq_work_queue(&data->bw_irq_work);
+		}
+	}
 
 	return policy->freq_table[index].frequency;
 }
@@ -1249,6 +1335,36 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 	policy->freq_table = table;
 	dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
 
+	if (icc_scaling_enabled) {
+		unsigned int j;
+
+		for (j = 0; j < LUT_MAX_ENTRIES &&
+		     table[j].frequency != CPUFREQ_TABLE_END; j++) {
+			struct device_node *np;
+			u32 bw_kbps = 0;
+
+			if (table[j].frequency == CPUFREQ_ENTRY_INVALID)
+				continue;
+
+			opp = dev_pm_opp_find_freq_exact(
+				cpu_dev,
+				(unsigned long)table[j].frequency * 1000,
+				true);
+			if (IS_ERR(opp))
+				continue;
+
+			np = dev_pm_opp_get_of_node(opp);
+			if (np) {
+				of_property_read_u32(np, "opp-peak-kBps",
+						     &bw_kbps);
+				of_node_put(np);
+			}
+			dev_pm_opp_put(opp);
+			drv_data->opp_bw_kbps[j] = bw_kbps;
+		}
+		policy->fast_switch_possible = true;
+	}
+
 	return 0;
 }
 
@@ -1609,6 +1725,12 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	data->soc_data = of_device_get_match_data(&pdev->dev);
 	data->base = base;
 	data->res = res;
+	data->policy = policy;
+	data->applied_bw_kbps = U32_MAX;
+	atomic_set(&data->target_bw_idx, -1);
+	mutex_init(&data->bw_lock);
+	init_irq_work(&data->bw_irq_work, qcom_cpufreq_bw_irq_work);
+	INIT_WORK(&data->bw_work, qcom_cpufreq_bw_work);
 	policy->driver_data = data;
 
 	cpu_count = qcom_get_related_cpus(index, policy->cpus);
@@ -1684,6 +1806,8 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	struct resource *res = data->res;
 	void __iomem *base = data->base;
 
+	irq_work_sync(&data->bw_irq_work);
+	cancel_work_sync(&data->bw_work);
 	dev_pm_opp_remove_all_dynamic(cpu_dev);
 	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
 	kfree(policy->freq_table);
