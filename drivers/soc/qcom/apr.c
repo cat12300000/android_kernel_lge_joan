@@ -232,7 +232,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	svc_id = hdr->dest_svc;
 	spin_lock_irqsave(&apr->svcs_lock, flags);
 	svc = idr_find(&apr->svcs_idr, svc_id);
-	if (svc && svc->dev->driver) {
+	if (svc && svc->dev && svc->dev->driver) {
 		adev = svc_to_apr_device(svc);
 		adrv = to_apr_driver(adev->dev.driver);
 	}
@@ -379,12 +379,15 @@ static void apr_device_remove(struct device *dev)
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
 	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr->svcs_lock, flags);
+	idr_remove(&apr->svcs_idr, adev->svc.id);
+	spin_unlock_irqrestore(&apr->svcs_lock, flags);
+	flush_workqueue(apr->rxwq);
 
 	if (adrv->remove)
 		adrv->remove(adev);
-	spin_lock(&apr->svcs_lock);
-	idr_remove(&apr->svcs_idr, adev->svc.id);
-	spin_unlock(&apr->svcs_lock);
 }
 
 static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -414,6 +417,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	struct packet_router *apr = dev_get_drvdata(dev);
 	struct apr_device *adev = NULL;
 	struct pkt_router_svc *svc;
+	unsigned long flags;
 	int ret;
 
 	adev = kzalloc_obj(*adev);
@@ -426,7 +430,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	svc->id = svc_id;
 	svc->pr = apr;
 	svc->priv = adev;
-	svc->dev = dev;
+	svc->dev = &adev->dev;
 	spin_lock_init(&svc->lock);
 
 	adev->domain_id = domain_id;
@@ -457,9 +461,9 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	if (ret)
 		goto out_put_device;
 
-	spin_lock(&apr->svcs_lock);
+	spin_lock_irqsave(&apr->svcs_lock, flags);
 	ret = idr_alloc(&apr->svcs_idr, svc, svc_id, svc_id + 1, GFP_ATOMIC);
-	spin_unlock(&apr->svcs_lock);
+	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 	if (ret < 0) {
 		dev_err(dev, "idr_alloc failed: %d\n", ret);
 		goto out_put_device;
@@ -484,9 +488,9 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	return 0;
 
 out_remove_idr:
-	spin_lock(&apr->svcs_lock);
+	spin_lock_irqsave(&apr->svcs_lock, flags);
 	idr_remove(&apr->svcs_idr, svc_id);
-	spin_unlock(&apr->svcs_lock);
+	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 	flush_workqueue(apr->rxwq);
 out_put_device:
 	put_device(&adev->dev);
@@ -575,13 +579,22 @@ static void of_register_apr_devices(struct device *dev, const char *svc_path)
 static int apr_remove_device(struct device *dev, void *svc_path)
 {
 	struct apr_device *adev = to_apr_device(dev);
+	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	unsigned long flags;
 
-	if (svc_path && adev->service_path) {
-		if (!strcmp(adev->service_path, (char *)svc_path))
-			device_unregister(&adev->dev);
-	} else {
-		device_unregister(&adev->dev);
+	if (svc_path) {
+		if (!adev->service_path ||
+		    strcmp(adev->service_path, (char *)svc_path))
+			return 0;
 	}
+
+	/* Remove from svcs_idr even if no driver was bound to adev */
+	spin_lock_irqsave(&apr->svcs_lock, flags);
+	idr_remove(&apr->svcs_idr, adev->svc.id);
+	spin_unlock_irqrestore(&apr->svcs_lock, flags);
+	flush_workqueue(apr->rxwq);
+
+	device_unregister(&adev->dev);
 
 	return 0;
 }
@@ -629,7 +642,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
-	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
+	apr->rxwq = alloc_ordered_workqueue("qcom_apr_rx",
+					    WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!apr->rxwq) {
 		dev_err(apr->dev, "Failed to start Rx WQ\n");
 		return -ENOMEM;
@@ -666,10 +680,20 @@ destroy_wq:
 static void apr_remove(struct rpmsg_device *rpdev)
 {
 	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+	struct apr_rx_buf *abuf, *b;
+	unsigned long flags;
 
 	pdr_handle_release(apr->pdr);
+	flush_workqueue(apr->rxwq);
 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
 	destroy_workqueue(apr->rxwq);
+
+	spin_lock_irqsave(&apr->rx_lock, flags);
+	list_for_each_entry_safe(abuf, b, &apr->rx_list, node) {
+		list_del(&abuf->node);
+		kfree(abuf);
+	}
+	spin_unlock_irqrestore(&apr->rx_lock, flags);
 }
 
 /*

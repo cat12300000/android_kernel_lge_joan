@@ -961,7 +961,6 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 		ret = -ETIMEDOUT;
 		goto pm_put;
 	}
-	return 0;
 
 pm_put:
 	pm_runtime_put(ctrl->dev);
@@ -1304,13 +1303,15 @@ static void qcom_slim_ngd_master_worker(struct work_struct *work)
 capability_retry:
 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
 	if (!ret) {
-		if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
+		enum qcom_slim_ngd_state prev_state = ctrl->state;
+
+		if (prev_state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
 			complete(&ctrl->reconf);
 		else
 			dev_err(ctrl->dev, "unexpected state:%d\n",
-						ctrl->state);
+						prev_state);
 
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
+		if (prev_state == QCOM_SLIM_NGD_CTRL_DOWN)
 			qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
@@ -1352,7 +1353,7 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
