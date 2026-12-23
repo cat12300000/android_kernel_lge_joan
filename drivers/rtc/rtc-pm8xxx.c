@@ -37,6 +37,7 @@
  * @alarm_ctrl2:	address of alarm control2 register
  * @alarm_rw:		base address of alarm read-write registers
  * @alarm_en:		alarm enable mask
+ * @alarm_clear_w1c:	alarm_ctrl2 is a write-1-to-clear strobe (QPNP SPMI)
  */
 struct pm8xxx_rtc_regs {
 	unsigned int ctrl;
@@ -46,6 +47,7 @@ struct pm8xxx_rtc_regs {
 	unsigned int alarm_ctrl2;
 	unsigned int alarm_rw;
 	unsigned int alarm_en;
+	bool alarm_clear_w1c;
 };
 
 struct qcom_uefi_rtc_info {
@@ -278,6 +280,8 @@ static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 	rtc_dd->offset_dirty = false;
 out:
 	rtc_dd->offset = offset;
+	rtc_dd->rtc->range_min = offset;
+	rtc_dd->rtc->range_max = (time64_t)U32_MAX + offset;
 
 	return 0;
 }
@@ -366,6 +370,7 @@ static int pm8xxx_rtc_set_time(struct device *dev, struct rtc_time *tm)
 static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+	time64_t full_secs;
 	u32 secs;
 	int rc;
 
@@ -373,12 +378,24 @@ static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	if (rc)
 		return rc;
 
-	secs += rtc_dd->offset;
-	rtc_time64_to_tm(secs, tm);
+	full_secs = (time64_t)secs + rtc_dd->offset;
+	rtc_time64_to_tm(full_secs, tm);
 
 	dev_dbg(dev, "read time: %ptRd %ptRt (%u + %u)\n", tm, tm,
-			secs - rtc_dd->offset, rtc_dd->offset);
+			secs, rtc_dd->offset);
 	return 0;
+}
+
+static int pm8xxx_rtc_clear_alarm_status(struct pm8xxx_rtc *rtc_dd)
+{
+	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+
+	if (regs->alarm_clear_w1c)
+		return regmap_write(rtc_dd->regmap, regs->alarm_ctrl2,
+				    PM8xxx_RTC_ALARM_CLEAR);
+
+	return regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+				  PM8xxx_RTC_ALARM_CLEAR, 0);
 }
 
 static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
@@ -386,15 +403,22 @@ static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	u8 value[NUM_8_BIT_RTC_REGS];
+	time64_t alarm_secs;
 	u32 secs;
 	int rc;
 
-	secs = rtc_tm_to_time64(&alarm->time);
-	secs -= rtc_dd->offset;
+	alarm_secs = rtc_tm_to_time64(&alarm->time) - rtc_dd->offset;
+	if (alarm_secs < 0 || alarm_secs > U32_MAX)
+		return -EINVAL;
+	secs = (u32)alarm_secs;
 	put_unaligned_le32(secs, value);
 
 	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl,
 				regs->alarm_en, 0);
+	if (rc)
+		return rc;
+
+	rc = pm8xxx_rtc_clear_alarm_status(rtc_dd);
 	if (rc)
 		return rc;
 
@@ -421,6 +445,7 @@ static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	u8 value[NUM_8_BIT_RTC_REGS];
 	unsigned int ctrl_reg;
+	time64_t full_secs;
 	u32 secs;
 	int rc;
 
@@ -430,8 +455,8 @@ static int pm8xxx_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 		return rc;
 
 	secs = get_unaligned_le32(value);
-	secs += rtc_dd->offset;
-	rtc_time64_to_tm(secs, &alarm->time);
+	full_secs = (time64_t)secs + rtc_dd->offset;
+	rtc_time64_to_tm(full_secs, &alarm->time);
 
 	rc = regmap_read(rtc_dd->regmap, regs->alarm_ctrl, &ctrl_reg);
 	if (rc)
@@ -464,6 +489,10 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 
 	/* Clear alarm register */
 	if (!enable) {
+		rc = pm8xxx_rtc_clear_alarm_status(rtc_dd);
+		if (rc)
+			return rc;
+
 		rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
 				       sizeof(value));
 		if (rc)
@@ -481,25 +510,31 @@ static const struct rtc_class_ops pm8xxx_rtc_ops = {
 	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
 };
 
+static const struct rtc_class_ops pm8xxx_rtc_ro_ops = {
+	.read_time	= pm8xxx_rtc_read_time,
+	.set_alarm	= pm8xxx_rtc_set_alarm,
+	.read_alarm	= pm8xxx_rtc_read_alarm,
+	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
+};
+
 static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_id;
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	int rc;
 
-	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
-
-	/* Disable alarm */
+	/* Disable and clear hardware alarm latch before scheduling irqwork */
 	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl,
 				regs->alarm_en, 0);
 	if (rc)
 		return IRQ_NONE;
 
 	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	rc = pm8xxx_rtc_clear_alarm_status(rtc_dd);
 	if (rc)
 		return IRQ_NONE;
+
+	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
 
 	return IRQ_HANDLED;
 }
@@ -507,6 +542,17 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 static int pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
 {
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+	unsigned int ctrl;
+	int rc;
+
+	if (!rtc_dd->allow_set_time) {
+		rc = regmap_read(rtc_dd->regmap, regs->ctrl, &ctrl);
+		if (rc)
+			return rc;
+		if (!(ctrl & PM8xxx_RTC_ENABLE))
+			dev_warn(rtc_dd->dev, "read-only RTC is not enabled by firmware\n");
+		return 0;
+	}
 
 	return regmap_update_bits(rtc_dd->regmap, regs->ctrl, PM8xxx_RTC_ENABLE,
 				  PM8xxx_RTC_ENABLE);
@@ -540,6 +586,7 @@ static const struct pm8xxx_rtc_regs pm8941_regs = {
 	.alarm_ctrl	= 0x6146,
 	.alarm_ctrl2	= 0x6148,
 	.alarm_en	= BIT(7),
+	.alarm_clear_w1c = true,
 };
 
 static const struct pm8xxx_rtc_regs pmk8350_regs = {
@@ -550,6 +597,7 @@ static const struct pm8xxx_rtc_regs pmk8350_regs = {
 	.alarm_ctrl	= 0x6246,
 	.alarm_ctrl2	= 0x6248,
 	.alarm_en	= BIT(7),
+	.alarm_clear_w1c = true,
 };
 
 static const struct of_device_id pm8xxx_id_table[] = {
@@ -637,8 +685,13 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(rtc_dd->rtc))
 		return PTR_ERR(rtc_dd->rtc);
 
-	rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
-	rtc_dd->rtc->range_max = U32_MAX;
+	if (rtc_dd->allow_set_time || rtc_dd->nvmem_cell || rtc_dd->use_uefi)
+		rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
+	else
+		rtc_dd->rtc->ops = &pm8xxx_rtc_ro_ops;
+
+	rtc_dd->rtc->range_min = rtc_dd->offset;
+	rtc_dd->rtc->range_max = (time64_t)U32_MAX + rtc_dd->offset;
 
 	if (rtc_dd->alarm_irq) {
 		rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
@@ -648,11 +701,13 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		if (rc < 0)
 			return rc;
 
-		rc = devm_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
+		rc = devm_device_init_wakeup(&pdev->dev);
 		if (rc)
 			return rc;
 
-		devm_device_init_wakeup(&pdev->dev);
+		rc = devm_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
+		if (rc)
+			return rc;
 	} else {
 		clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
 	}
