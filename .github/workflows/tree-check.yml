@@ -1,0 +1,66 @@
+name: Check the full ROM kernel
+
+# Builds what the lineage-24.0 device tree builds: joan_defconfig, all
+# modules, and the external GPU, ION, TrustZone and fingerprint modules.
+on:
+  push:
+    branches: [joan-7.3-tree]
+  workflow_dispatch:
+
+env:
+  KGSL_REV: 4491742fdc93dfe71997442fcbc083fd5ec6f05a
+  ION_REV: bc13a9409e915ddde9e21ec5d67497f5ca0218f5
+  DEVICE_BRANCH: lineage-24.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install LLVM and build deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bc bison flex libssl-dev libelf-dev cpio lz4 python3 device-tree-compiler
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+
+      - name: Get the external modules
+        run: |
+          mkdir ../ext
+          git clone -q https://github.com/kernel86-64/kgsl_joan ../ext/kgsl
+          git -C ../ext/kgsl checkout -q "$KGSL_REV"
+          git clone -q https://github.com/kernel86-64/ion_legacy ../ext/ion
+          git -C ../ext/ion checkout -q "$ION_REV"
+          git clone -q --depth 1 -b "$DEVICE_BRANCH" https://github.com/cat12300000/android_device_lge_joan ../ext/device
+
+      - name: Configure
+        run: |
+          mkdir out
+          make O=out ARCH=arm64 LLVM=1 joan_defconfig
+          F='CC_|CLANG|LLD|AS_|LD_|RUST|PAHOLE|GCC|TOOLS_SUPPORT'
+          diff <(grep '^CONFIG_' joan/device.config | grep -vE "$F" | sort) \
+               <(grep '^CONFIG_' out/.config | grep -vE "$F" | sort)
+
+      - name: Build the kernel and modules
+        run: make O=out ARCH=arm64 LLVM=1 -j$(nproc) Image.gz qcom/msm8998-lg-joan.dtb modules > build.log 2>&1 || { grep -E 'error|undefined' build.log | head -40; tail -20 build.log; exit 1; }
+
+      - name: Build the external modules
+        run: |
+          mkdir dist; fail=0
+          for m in ion kgsl device/qseecom/kmod; do
+            echo "== $m"
+            make -C out ARCH=arm64 LLVM=1 -j$(nproc) M="$(realpath ../ext/$m)" modules || fail=1
+          done
+          find ../ext -name '*.ko' -exec cp {} dist/ \;
+          ls -l dist
+          test $fail = 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joan-tree-modules-${{ github.sha }}
+          path: dist/
