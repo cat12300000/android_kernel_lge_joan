@@ -63,6 +63,19 @@ static unsigned int cpu_latency_us = 100;
 module_param(cpu_latency_us, uint, 0644);
 MODULE_PARM_DESC(cpu_latency_us, "CPU wakeup latency limit while the screen is on, applied at the next screen on or resume (0 = none)");
 
+/*
+ * After sleeping with AOD the panel sometimes keeps showing its old image
+ * although new frames are sent. Read its status on every such resume, log it
+ * when it changes, and power-cycle the panel if it is asleep or not displaying.
+ */
+static bool aod_check = true;
+module_param(aod_check, bool, 0644);
+MODULE_PARM_DESC(aod_check, "Read the panel status when resuming from AOD");
+
+static bool aod_repower;
+module_param(aod_repower, bool, 0644);
+MODULE_PARM_DESC(aod_repower, "Power-cycle the panel at the next resume from AOD (clears itself)");
+
 static const struct regulator_bulk_data sw43402_supplies[] = {
 	{ .supply = "vddio" },	/* 1.8 V, board gpio-enabled */
 	{ .supply = "vpnl" },	/* panel rail, board gpio-enabled */
@@ -81,6 +94,8 @@ struct sw43402_panel {
 	unsigned int boosted_level;
 	struct pm_qos_request latency_req;
 	bool panel_on;
+	/* Last status logged at an AOD resume, -1 before the first one */
+	int aod_status;
 };
 
 static inline struct sw43402_panel *to_sw43402(struct drm_panel *panel)
@@ -162,12 +177,62 @@ static int sw43402_pm_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+/* Bits of the DCS get_power_mode reply */
+#define SW43402_POWER_MODE_ON	(BIT(4) | BIT(2))	/* sleep out, display on */
+
+/* Returns true if the panel must be power-cycled to show new frames. */
+static bool sw43402_aod_needs_repower(struct sw43402_panel *ctx)
+{
+	struct device *dev = &ctx->link->dev;
+	u8 power = 0, signal = 0;
+	int ret, status;
+
+	if (READ_ONCE(aod_repower)) {
+		WRITE_ONCE(aod_repower, false);
+		dev_info(dev, "AOD resume: panel power cycle requested\n");
+		return true;
+	}
+
+	if (!READ_ONCE(aod_check))
+		return false;
+
+	ret = mipi_dsi_dcs_read(ctx->link, MIPI_DCS_GET_POWER_MODE, &power, 1);
+	if (ret == 1)
+		ret = mipi_dsi_dcs_read(ctx->link, MIPI_DCS_GET_SIGNAL_MODE,
+					&signal, 1);
+	if (ret != 1) {
+		/* A failed read says nothing about the image: only report it. */
+		dev_warn_ratelimited(dev, "AOD resume: status read failed: %d\n",
+				     ret);
+		return false;
+	}
+
+	status = power << 8 | signal;
+	if (status != ctx->aod_status) {
+		dev_info(dev, "AOD resume: power mode 0x%02x, signal mode 0x%02x\n",
+			 power, signal);
+		ctx->aod_status = status;
+	}
+
+	return (power & SW43402_POWER_MODE_ON) != SW43402_POWER_MODE_ON;
+}
+
+static void sw43402_power_off(struct sw43402_panel *ctx);
+
 static int sw43402_prepare(struct drm_panel *panel)
 {
 	struct sw43402_panel *ctx = to_sw43402(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
+
+	if (ctx->self_refresh && sw43402_aod_needs_repower(ctx)) {
+		dev_warn(&ctx->link->dev, "AOD resume: power-cycling the panel\n");
+		ctx->self_refresh = false;
+		/* Let drm_panel_enable() write the brightness again. */
+		ctx->boosted_level = 0;
+		sw43402_power_off(ctx);
+	}
 
 	/*
 	 * Returning from system suspend while the panel stayed lit in GRAM
@@ -285,25 +350,9 @@ static int sw43402_prepare(struct drm_panel *panel)
 	return dsi_ctx.accum_err;
 }
 
-static int sw43402_unprepare(struct drm_panel *panel)
+static void sw43402_power_off(struct sw43402_panel *ctx)
 {
-	struct sw43402_panel *ctx = to_sw43402(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
-
-	/*
-	 * During system mem suspend while the display is still active (AOD /
-	 * STATE_DOZE_SUSPEND), keep the panel rails, reset and GRAM alive so
-	 * the command-mode OLED continues self-refreshing while DPU/DSI/SoC
-	 * sleep. Normal display-off (PowerMode::kOff) happens outside system
-	 * suspend and still performs the full ELVSS shutdown sequence below.
-	 */
-	if (ctx->in_system_suspend) {
-		ctx->self_refresh = true;
-		return 0;
-	}
-
-	ctx->panel_on = false;
-	sw43402_update_latency(ctx);
 
 	/*
 	 * LG OLED ELVSS shutdown-prep sequence, byte-faithful to the
@@ -330,6 +379,28 @@ static int sw43402_unprepare(struct drm_panel *panel)
 
 	gpiod_set_value(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(sw43402_supplies), ctx->supplies);
+}
+
+static int sw43402_unprepare(struct drm_panel *panel)
+{
+	struct sw43402_panel *ctx = to_sw43402(panel);
+
+	/*
+	 * During system mem suspend while the display is still active (AOD /
+	 * STATE_DOZE_SUSPEND), keep the panel rails, reset and GRAM alive so
+	 * the command-mode OLED continues self-refreshing while DPU/DSI/SoC
+	 * sleep. Normal display-off (PowerMode::kOff) happens outside system
+	 * suspend and still performs the full ELVSS shutdown sequence below.
+	 */
+	if (ctx->in_system_suspend) {
+		ctx->self_refresh = true;
+		return 0;
+	}
+
+	ctx->panel_on = false;
+	sw43402_update_latency(ctx);
+
+	sw43402_power_off(ctx);
 
 	return 0;
 }
@@ -578,6 +649,44 @@ static const struct drm_panel_funcs sw43402_funcs = {
 	.get_modes = sw43402_get_modes,
 };
 
+/* Live panel status, to be read while the picture is stuck. */
+static ssize_t panel_status_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	static const u8 regs[] = { 0x05, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+	struct sw43402_panel *ctx = dev_get_drvdata(dev);
+	struct backlight_device *bl = ctx->base.backlight;
+	int i, ret, len = 0;
+	u8 val;
+
+	mutex_lock(&bl->update_lock);
+	if (!ctx->base.prepared) {
+		mutex_unlock(&bl->update_lock);
+		return sysfs_emit(buf, "off\n");
+	}
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		val = 0;
+		ret = mipi_dsi_dcs_read(ctx->link, regs[i], &val, 1);
+		if (ret == 1)
+			len += sysfs_emit_at(buf, len, "%02x: %02x\n",
+					     regs[i], val);
+		else
+			len += sysfs_emit_at(buf, len, "%02x: error %d\n",
+					     regs[i], ret);
+	}
+	mutex_unlock(&bl->update_lock);
+
+	return len;
+}
+static DEVICE_ATTR_ADMIN_RO(panel_status);
+
+static struct attribute *sw43402_attrs[] = {
+	&dev_attr_panel_status.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(sw43402);
+
 static int sw43402_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -601,6 +710,7 @@ static int sw43402_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get reset-gpios\n");
 
 	ctx->link = dsi;
+	ctx->aod_status = -1;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;
@@ -664,6 +774,7 @@ static struct mipi_dsi_driver sw43402_driver = {
 	.driver = {
 		.name = "panel-lg-sw43402",
 		.of_match_table = sw43402_of_match,
+		.dev_groups = sw43402_groups,
 	},
 	.probe = sw43402_probe,
 	.remove = sw43402_remove,
