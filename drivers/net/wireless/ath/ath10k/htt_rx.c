@@ -42,12 +42,46 @@ ath10k_htt_rx_find_skb_paddr(struct ath10k *ar, u64 paddr)
 	return NULL;
 }
 
+/* WCN3990 firmware puts at most 32 MSDUs in one in-order indication and cuts an
+ * A-MSDU that does not fit: the rest comes first in the next indication for the
+ * same peer and TID. Hold the start here until then.
+ *
+ * Kept here rather than in struct ath10k_htt: that layout is shared with the
+ * prebuilt ath10k_snoc module. There is one radio, and rx_ring.lock protects it.
+ */
+#define ATH10K_HTT_RX_PARTIAL_MAX	128
+
+static struct {
+	struct sk_buff_head list;
+	u16 peer_id;
+	u8 vdev_id;
+	u8 tid;
+	bool resync;
+} ath10k_htt_rx_partial = {
+	.list = {
+		.next = (struct sk_buff *)&ath10k_htt_rx_partial.list,
+		.prev = (struct sk_buff *)&ath10k_htt_rx_partial.list,
+	},
+};
+
+/* The rest may still arrive: resync makes sure that it is dropped too. */
+static void ath10k_htt_rx_partial_drop(void)
+{
+	if (skb_queue_empty(&ath10k_htt_rx_partial.list))
+		return;
+
+	__skb_queue_purge(&ath10k_htt_rx_partial.list);
+	ath10k_htt_rx_partial.resync = true;
+}
+
 static void ath10k_htt_rx_ring_free(struct ath10k_htt *htt)
 {
 	struct sk_buff *skb;
 	struct ath10k_skb_rxcb *rxcb;
 	struct hlist_node *n;
 	int i;
+
+	ath10k_htt_rx_partial_drop();
 
 	if (htt->rx_ring.in_ord_rx) {
 		hash_for_each_safe(htt->rx_ring.skb_table, i, n, rxcb, hlist) {
@@ -3274,11 +3308,7 @@ static void ath10k_htt_rx_h_rx_offload(struct ath10k *ar,
 
 static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 {
-	/* Kept here rather than in struct ath10k_htt: that layout is shared with
-	 * the prebuilt ath10k_snoc module. There is one radio, and the caller
-	 * holds rx_ring.lock.
-	 */
-	static bool resync;
+	struct sk_buff_head *partial = &ath10k_htt_rx_partial.list;
 	struct ath10k_htt *htt = &ar->htt;
 	struct htt_resp *resp = (void *)skb->data;
 	struct ieee80211_rx_status *status = &htt->rx_status;
@@ -3341,6 +3371,17 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 	if (offload)
 		ath10k_htt_rx_h_rx_offload(ar, &list);
 
+	if (!skb_queue_empty(partial) && !skb_queue_empty(&list) && !frag &&
+	    ath10k_htt_rx_partial.peer_id == peer_id &&
+	    ath10k_htt_rx_partial.vdev_id == vdev_id &&
+	    ath10k_htt_rx_partial.tid == tid) {
+		/* A new A-MSDU here means that the rest was lost. */
+		if (ath10k_htt_rx_amsdu_has_first(&ar->hw_params, &list))
+			ath10k_htt_rx_partial_drop();
+		else
+			skb_queue_splice_init(partial, &list);
+	}
+
 	while (!skb_queue_empty(&list)) {
 		__skb_queue_head_init(&amsdu);
 		ret = ath10k_htt_rx_extract_amsdu(&ar->hw_params, &list, &amsdu);
@@ -3349,8 +3390,8 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 			/* The tail of an A-MSDU whose start was dropped below
 			 * must not be handled as a frame of its own.
 			 */
-			if (resync) {
-				resync = false;
+			if (ath10k_htt_rx_partial.resync) {
+				ath10k_htt_rx_partial.resync = false;
 				if (!ath10k_htt_rx_amsdu_has_first(&ar->hw_params,
 								   &amsdu)) {
 					__skb_queue_purge(&amsdu);
@@ -3373,15 +3414,28 @@ static int ath10k_htt_rx_in_ord_ind(struct ath10k *ar, struct sk_buff *skb)
 		case -EAGAIN:
 			/* The indication ended without a last MSDU. Its buffers
 			 * were already looked up by paddr and taken off the
-			 * ring, so the ring is still in sync: drop the
-			 * incomplete A-MSDU instead of restarting the firmware,
-			 * which costs about 30 seconds of connectivity.
+			 * ring, so the ring is still in sync: keep the start
+			 * of the A-MSDU for the next indication.
+			 */
+			if (!frag && skb_queue_len(&list) <= ATH10K_HTT_RX_PARTIAL_MAX &&
+			    ath10k_htt_rx_amsdu_has_first(&ar->hw_params, &list)) {
+				ath10k_htt_rx_partial_drop();
+				skb_queue_splice_init(&list, partial);
+				ath10k_htt_rx_partial.peer_id = peer_id;
+				ath10k_htt_rx_partial.vdev_id = vdev_id;
+				ath10k_htt_rx_partial.tid = tid;
+				ret = 0;
+				break;
+			}
+
+			/* Drop it instead of restarting the firmware, which
+			 * costs about 30 seconds of connectivity.
 			 */
 			if (net_ratelimit())
 				ath10k_warn(ar, "dropping incomplete amsdu, %u msdus\n",
 					    skb_queue_len(&list));
 			__skb_queue_purge(&list);
-			resync = true;
+			ath10k_htt_rx_partial.resync = true;
 			ret = 0;
 			break;
 		default:
