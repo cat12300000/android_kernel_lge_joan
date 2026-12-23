@@ -825,6 +825,7 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 	const struct dpu_mdss_cfg *catalog;
 
 	int primary_planes_idx = 0, cursor_planes_idx = 0, i, ret;
+	int extra_planes = 0, max_extra_planes;
 	int max_crtc_count;
 	dev = dpu_kms->dev;
 	priv = dev->dev_private;
@@ -847,6 +848,13 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 
 	max_crtc_count = min(catalog->mixer_count, num_encoders);
 
+	/*
+	 * A mixer blends a fixed number of planes. Userspace has no way to read
+	 * that limit, so do not offer a CRTC more virtual planes than it can
+	 * blend: its primary plane plus these.
+	 */
+	max_extra_planes = catalog->caps->max_mixer_blendstages - DPU_STAGE_0 - 1;
+
 	/* Create the planes, keeping track of one primary/cursor per crtc */
 	for (i = 0; i < catalog->sspp_count; i++) {
 		enum drm_plane_type type;
@@ -858,6 +866,10 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			type = DRM_PLANE_TYPE_PRIMARY;
 		else
 			type = DRM_PLANE_TYPE_OVERLAY;
+
+		if (dpu_use_virtual_planes && type != DRM_PLANE_TYPE_PRIMARY &&
+		    extra_planes++ >= max_extra_planes)
+			continue;
 
 		DPU_DEBUG("Create plane type %d with features %lx (cur %lx)\n",
 			  type, catalog->sspp[i].features,
