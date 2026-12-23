@@ -31,14 +31,18 @@
 #define BU24235_NAME		"bu24235"
 
 /*
- * The focus DAC is a signed 16-bit position that LG clamps to +/-512
- * (0x1ff..0x200 wraps).  Expose the standard 0..1023 absolute range
- * centred on DAC 0; the EEPROM calibration limits that would narrow it
- * are not decoded yet.
+ * The focus position is a signed 16-bit DAC value and LG writes it without
+ * clamping. A higher value focuses closer: text at 13 cm is sharpest near
+ * DAC 610, far objects near DAC 400. The module EEPROM lists positions up to
+ * 790, so allow that much. The control is offset by 512 to stay positive and
+ * compatible with userspace written for the former -512..511 range.
  */
-#define BU24235_MAX_FOCUS_POS	1023
+#define BU24235_FOCUS_OFFSET	512
+#define BU24235_MAX_FOCUS_DAC	790
+#define BU24235_MAX_FOCUS_POS	(BU24235_MAX_FOCUS_DAC + BU24235_FOCUS_OFFSET)
+#define BU24235_DEF_FOCUS_POS	930
 
-/* Lens rest position (infinity end) used when parking before power-off. */
+/* Lens position used when parking before power-off. */
 #define BU24235_PARK_DAC	511
 
 /*
@@ -626,7 +630,7 @@ static int bu24235_set_focus(struct bu24235_device *bu24235, s32 val)
 		}
 	}
 
-	dac = (s16)(val - BU24235_MAX_FOCUS_POS / 2 - 1);
+	dac = val - BU24235_FOCUS_OFFSET;
 
 	return bu24235_move(bu24235, dac);
 }
@@ -750,7 +754,7 @@ static int bu24235_probe(struct i2c_client *client)
 	v4l2_ctrl_handler_init(&bu24235->ctrls, 1);
 	v4l2_ctrl_new_std(&bu24235->ctrls, &bu24235_ctrl_ops,
 			  V4L2_CID_FOCUS_ABSOLUTE, 0, BU24235_MAX_FOCUS_POS,
-			  1, BU24235_MAX_FOCUS_POS / 2);
+			  1, BU24235_DEF_FOCUS_POS);
 	bu24235->sd.ctrl_handler = &bu24235->ctrls;
 	if (bu24235->ctrls.error) {
 		ret = bu24235->ctrls.error;
