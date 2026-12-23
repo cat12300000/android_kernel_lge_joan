@@ -1007,13 +1007,15 @@ static int imx351_disable_streams(struct v4l2_subdev *sd,
 
 	ret = cci_write(imx351->regmap, IMX351_REG_MODE_SELECT,
 			IMX351_MODE_STANDBY, NULL);
+	if (ret)
+		dev_err(imx351->dev, "failed to enter standby: %d\n", ret);
 
 	__v4l2_ctrl_grab(imx351->hflip, false);
 	__v4l2_ctrl_grab(imx351->vflip, false);
 
 	pm_runtime_put(imx351->dev);
 
-	return ret;
+	return 0;
 }
 
 static void imx351_fill_format(struct imx351 *imx351,

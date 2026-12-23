@@ -256,6 +256,8 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct media_entity *entity;
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
+	struct v4l2_subdev *started[8];
+	unsigned int n_started = 0;
 	int ret;
 
 	ret = video_device_pipeline_alloc_start(vdev);
@@ -284,11 +286,16 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto error;
+
+		if (!ret && n_started < ARRAY_SIZE(started))
+			started[n_started++] = subdev;
 	}
 
 	return 0;
 
 error:
+	while (n_started--)
+		v4l2_subdev_call(started[n_started], video, s_stream, 0);
 	video_device_pipeline_stop(vdev);
 
 flush_buffers:
@@ -321,10 +328,10 @@ static void video_stop_streaming(struct vb2_queue *q)
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
 
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
+		if (ret && ret != -ENOIOCTLCMD)
+			dev_err(video->camss->dev,
+				"Video pipeline stop failed on %s: %d\n",
+				subdev->name, ret);
 	}
 
 	video_device_pipeline_stop(vdev);

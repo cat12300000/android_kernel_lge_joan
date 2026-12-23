@@ -790,13 +790,15 @@ static int s5k3m3_disable_streams(struct v4l2_subdev *sd,
 	int ret;
 
 	ret = cci_write(s5k3m3->regmap, S5K3M3_REG_CTRL_MODE, 0, NULL);
+	if (ret)
+		dev_err(s5k3m3->dev, "failed to enter standby: %d\n", ret);
 
 	__v4l2_ctrl_grab(s5k3m3->hflip, false);
 	__v4l2_ctrl_grab(s5k3m3->vflip, false);
 
 	pm_runtime_put(s5k3m3->dev);
 
-	return ret;
+	return 0;
 }
 
 static void s5k3m3_fill_format(struct s5k3m3 *s5k3m3,

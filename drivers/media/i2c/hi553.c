@@ -3738,10 +3738,12 @@ static int hi553_disable_streams(struct v4l2_subdev *sd,
 
 	ret = cci_write(hi553->regmap, HI553_REG_MODE_SELECT,
 			HI553_MODE_STANDBY, NULL);
+	if (ret)
+		dev_err(hi553->dev, "failed to enter standby: %d\n", ret);
 
 	pm_runtime_put(hi553->dev);
 
-	return ret;
+	return 0;
 }
 
 static void hi553_fill_format(struct hi553 *hi553,
