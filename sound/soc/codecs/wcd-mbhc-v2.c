@@ -347,7 +347,8 @@ static void wcd_mbhc_hph_pa_on(struct wcd_mbhc *mbhc)
 static void wcd_mbhc_report_plug_removal(struct wcd_mbhc *mbhc,
 					 enum snd_jack_types jack_type)
 {
-	mbhc->hph_status &= ~jack_type;
+	mbhc->hph_status &= ~(jack_type | SND_JACK_HEADSET |
+			      SND_JACK_LINEOUT | SND_JACK_MECHANICAL);
 	/*
 	 * cancel possibly scheduled btn work and
 	 * report release if we reported button press
@@ -396,6 +397,11 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 	if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADSET &&
 	    jack_type == SND_JACK_HEADPHONE)
 		mbhc->hph_status &= ~SND_JACK_HEADSET;
+	if (mbhc->current_plug == MBHC_PLUG_TYPE_HIGH_HPH &&
+	    jack_type != SND_JACK_LINEOUT) {
+		mbhc->hph_status &= ~SND_JACK_LINEOUT;
+		mbhc->force_linein = false;
+	}
 
 	/* Report insertion */
 	switch (jack_type) {
@@ -438,7 +444,7 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 	 * will not be correct resulting in lineout detected
 	 * as headphone.
 	 */
-	if (is_pa_on && mbhc->force_linein) {
+	if (is_pa_on && mbhc->force_linein && jack_type == SND_JACK_HEADPHONE) {
 		jack_type = SND_JACK_LINEOUT;
 		mbhc->current_plug = MBHC_PLUG_TYPE_HIGH_HPH;
 		if (mbhc->hph_status) {
@@ -719,7 +725,8 @@ static void wcd_btn_long_press_fn(struct work_struct *work)
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct wcd_mbhc *mbhc = container_of(dwork, struct wcd_mbhc, mbhc_btn_dwork);
 
-	if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADSET)
+	if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADSET &&
+	    !wcd_mbhc_read_field(mbhc, WCD_MBHC_SWCH_LEVEL_REMOVE))
 		snd_soc_jack_report(mbhc->jack, mbhc->buttons_pressed,
 				    mbhc->buttons_pressed);
 }
@@ -732,6 +739,10 @@ static irqreturn_t wcd_mbhc_btn_press_handler(int irq, void *data)
 
 	mutex_lock(&mbhc->lock);
 	wcd_cancel_btn_work(mbhc);
+	/* Reject phantom button press when mechanical switch is already open */
+	if (wcd_mbhc_read_field(mbhc, WCD_MBHC_SWCH_LEVEL_REMOVE))
+		goto done;
+
 	mbhc->is_btn_press = true;
 	msec_val = jiffies_to_msecs(jiffies - mbhc->jiffies_atreport);
 
@@ -774,7 +785,8 @@ static irqreturn_t wcd_mbhc_btn_release_handler(int irq, void *data)
 	if (ret == 0) { /* Reporting long button release event */
 		snd_soc_jack_report(mbhc->jack,	0, mbhc->buttons_pressed);
 	} else {
-		if (!mbhc->in_swch_irq_handler) {
+		if (!mbhc->in_swch_irq_handler &&
+		    !wcd_mbhc_read_field(mbhc, WCD_MBHC_SWCH_LEVEL_REMOVE)) {
 			/* Reporting btn press n Release */
 			snd_soc_jack_report(mbhc->jack, mbhc->buttons_pressed,
 					    mbhc->buttons_pressed);
@@ -1028,13 +1040,17 @@ static int wcd_measure_adc_once(struct wcd_mbhc *mbhc, int mux_ctl)
 /* To determine if cross connection occurred */
 static int wcd_check_cross_conn(struct wcd_mbhc *mbhc)
 {
-	u8 adc_mode, elect_ctl, adc_en, fsm_en;
+	u8 adc_mode, elect_ctl, adc_en, fsm_en, det_done;
 	int hphl_adc_res, hphr_adc_res;
 	bool is_cross_conn = false;
 
 	/* If PA is enabled, dont check for cross-connection */
 	if (wcd_mbhc_read_field(mbhc, WCD_MBHC_HPH_PA_EN))
 		return -EINVAL;
+
+	/* Mask button IRQs while sweeping MUX_CTL across HPH_L/HPH_R */
+	det_done = wcd_mbhc_read_field(mbhc, WCD_MBHC_DETECTION_DONE);
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, 0);
 
 	/* Read legacy electrical detection and disable */
 	elect_ctl = wcd_mbhc_read_field(mbhc, WCD_MBHC_ELECT_SCHMT_ISRC);
@@ -1049,13 +1065,17 @@ static int wcd_check_cross_conn(struct wcd_mbhc *mbhc)
 
 	/* Get adc result for HPH L */
 	hphl_adc_res = wcd_measure_adc_once(mbhc, MUX_CTL_HPH_L);
-	if (hphl_adc_res < 0)
+	if (hphl_adc_res < 0) {
+		wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, det_done);
 		return hphl_adc_res;
+	}
 
 	/* Get adc result for HPH R in mV */
 	hphr_adc_res = wcd_measure_adc_once(mbhc, MUX_CTL_HPH_R);
-	if (hphr_adc_res < 0)
+	if (hphr_adc_res < 0) {
+		wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, det_done);
 		return hphr_adc_res;
+	}
 
 	if (hphl_adc_res > HPHL_CROSS_CONN_THRESHOLD ||
 	    hphr_adc_res > HPHL_CROSS_CONN_THRESHOLD)
@@ -1073,6 +1093,7 @@ static int wcd_check_cross_conn(struct wcd_mbhc *mbhc)
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, fsm_en);
 	/* Restore electrical detection */
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_SCHMT_ISRC, elect_ctl);
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, det_done);
 
 	return is_cross_conn;
 }
@@ -1082,7 +1103,7 @@ static int wcd_mbhc_adc_get_hs_thres(struct wcd_mbhc *mbhc)
 	int hs_threshold, micbias_mv;
 
 	micbias_mv = wcd_mbhc_get_micbias(mbhc);
-	if (mbhc->cfg->hs_thr) {
+	if (mbhc->cfg->hs_thr && mbhc->cfg->micb_mv) {
 		if (mbhc->cfg->micb_mv == micbias_mv)
 			hs_threshold = mbhc->cfg->hs_thr;
 		else
@@ -1100,7 +1121,7 @@ static int wcd_mbhc_adc_get_hph_thres(struct wcd_mbhc *mbhc)
 	int hph_threshold, micbias_mv;
 
 	micbias_mv = wcd_mbhc_get_micbias(mbhc);
-	if (mbhc->cfg->hph_thr) {
+	if (mbhc->cfg->hph_thr && mbhc->cfg->micb_mv) {
 		if (mbhc->cfg->micb_mv == micbias_mv)
 			hph_threshold = mbhc->cfg->hph_thr;
 		else
@@ -1174,7 +1195,8 @@ static int wcd_mbhc_get_spl_hs_thres(struct wcd_mbhc *mbhc)
 	int hs_threshold, micbias_mv;
 
 	micbias_mv = wcd_mbhc_get_micbias(mbhc);
-	if (mbhc->cfg->hs_thr && mbhc->cfg->micb_mv != WCD_MBHC_ADC_MICBIAS_MV) {
+	if (mbhc->cfg->hs_thr && mbhc->cfg->micb_mv &&
+	    mbhc->cfg->micb_mv != WCD_MBHC_ADC_MICBIAS_MV) {
 		if (mbhc->cfg->micb_mv == micbias_mv)
 			hs_threshold = mbhc->cfg->hs_thr;
 		else
@@ -1273,7 +1295,6 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 		wcd_mbhc_find_plug_and_report(mbhc, plug_type);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ADC_MODE, 0);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ADC_EN, 0);
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, 1);
 		break;
 	default:
 		break;
@@ -1337,7 +1358,8 @@ correct_plug_type:
 		}
 
 		/* cable is extension cable */
-		if (output_mv > hs_threshold || mbhc->force_linein)
+		if (output_mv > hs_threshold ||
+		    (mbhc->force_linein && plug_type == MBHC_PLUG_TYPE_HEADPHONE))
 			plug_type = MBHC_PLUG_TYPE_HIGH_HPH;
 	}
 
