@@ -1998,6 +1998,8 @@
  * (firmware-lg-joan) and spans exactly the 15 MiB of slpi_mem.
  */
 &remoteproc_slpi {
+	/* Like the ADSP: joan_rprocs starts it once pd-mapper and sns-reg run. */
+	qcom,no-auto-boot;
 	firmware-name = "qcom/msm8998/joan/slpi_v2.mdt";
 	status = "okay";
 };
