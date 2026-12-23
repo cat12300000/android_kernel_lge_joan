@@ -279,6 +279,12 @@ static int alarmtimer_suspend(struct device *dev)
 	 * for.
 	 */
 	min = rtc_bound_alarmtime(rtc, min);
+	if (ktime_to_ns(min) <= KTIME_MAX - NSEC_PER_SEC) {
+		min = ns_to_ktime(DIV_ROUND_UP_ULL(ktime_to_ns(min),
+						   NSEC_PER_SEC) *
+				  NSEC_PER_SEC);
+		min = rtc_bound_alarmtime(rtc, min);
+	}
 
 	now = ktime_add(now, min);
 
@@ -292,10 +298,34 @@ static int alarmtimer_suspend(struct device *dev)
 static int alarmtimer_resume(struct device *dev)
 {
 	struct rtc_device *rtc;
+	ktime_t min = 0;
+	bool has_timer = false;
+	int i;
 
 	rtc = alarmtimer_get_rtcdev();
 	if (rtc)
 		rtc_timer_cancel(rtc, &rtctimer);
+
+	for (i = 0; i < ALARM_NUMTYPE; i++) {
+		struct alarm_base *base = &alarm_bases[i];
+		struct timerqueue_node *next;
+		ktime_t next_expires, delta;
+
+		scoped_guard(spinlock_irqsave, &base->lock) {
+			next = timerqueue_getnext(&base->timerqueue);
+			if (next)
+				next_expires = next->expires;
+		}
+		if (!next)
+			continue;
+		delta = ktime_sub(next_expires, base->get_ktime());
+		if (!has_timer || delta < min) {
+			min = delta;
+			has_timer = true;
+		}
+	}
+	if (has_timer && ktime_to_ns(min) < 2 * NSEC_PER_SEC)
+		pm_wakeup_event(dev, 2 * MSEC_PER_SEC);
 	return 0;
 }
 
