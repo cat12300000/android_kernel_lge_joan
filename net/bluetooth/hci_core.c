@@ -922,6 +922,30 @@ static void hci_power_on(struct work_struct *work)
 
 	err = hci_dev_do_open(hdev);
 	if (err < 0) {
+		hci_dev_clear_flag(hdev, HCI_AUTO_OFF);
+		/* Do not leave HCI_SETUP or HCI_CONFIG permanently set if the
+		 * initial bring-up or address-configuration open fails on a
+		 * non-persistent-setup controller; otherwise hci0 stays hidden
+		 * from mgmt index lists and bind(HCI_CHANNEL_USER) returns
+		 * -EBUSY until reboot.
+		 */
+		if (hci_test_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP)) {
+			if (hci_dev_test_and_clear_flag(hdev, HCI_SETUP)) {
+				if (hci_test_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG) ||
+				    (!bacmp(&hdev->bdaddr, BDADDR_ANY) &&
+				     !bacmp(&hdev->public_addr, BDADDR_ANY) &&
+				     !bacmp(&hdev->static_addr, BDADDR_ANY))) {
+					hci_dev_set_flag(hdev, HCI_UNCONFIGURED);
+					set_bit(HCI_RAW, &hdev->flags);
+				}
+				mgmt_index_added(hdev);
+			} else if (hci_dev_test_and_clear_flag(hdev, HCI_CONFIG)) {
+				if (!hci_dev_test_flag(hdev, HCI_UNCONFIGURED))
+					clear_bit(HCI_RAW, &hdev->flags);
+				mgmt_index_added(hdev);
+			}
+		}
+
 		hci_dev_lock(hdev);
 		mgmt_set_powered_failed(hdev, err);
 		hci_dev_unlock(hdev);
