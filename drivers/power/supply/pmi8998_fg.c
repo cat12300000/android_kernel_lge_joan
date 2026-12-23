@@ -321,37 +321,57 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		/* Get status from charger if available */
-		if (chip->chg_psy &&
-		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
-		} else {
-			/*
-			 * Fall back to capacity and current-based
-			 * status checking
-			 */
-			ret = pmi8998_fg_get_capacity(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-				break;
-			}
-			if (temp == 100) {
-				val->intval = POWER_SUPPLY_STATUS_FULL;
-				break;
-			}
+		/* Query charger live if available so status is never stale */
+		if (chip->chg_psy) {
+			union power_supply_propval propval;
 
-			ret = pmi8998_fg_get_current(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			ret = power_supply_get_property(chip->chg_psy,
+							POWER_SUPPLY_PROP_STATUS,
+							&propval);
+			if (!ret && propval.intval != POWER_SUPPLY_STATUS_UNKNOWN) {
+				/*
+				 * If the charger transiently reports NOT_CHARGING
+				 * while significant positive current (>50 mA) is
+				 * flowing into the cell, treat it as CHARGING.
+				 */
+				if (propval.intval == POWER_SUPPLY_STATUS_NOT_CHARGING &&
+				    !pmi8998_fg_get_current(chip, &temp) &&
+				    temp > 50000)
+					propval.intval = POWER_SUPPLY_STATUS_CHARGING;
+
+				chip->status = propval.intval;
+				val->intval = propval.intval;
 				break;
 			}
-			if (temp < 0)
-				val->intval = POWER_SUPPLY_STATUS_CHARGING;
-			else if (temp > 0)
-				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-			else
-				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			ret = 0;
 		}
+
+		/*
+		 * Fall back to capacity and current-based status checking.
+		 * pmi8998_fg_get_current() returns positive uA when charging
+		 * and negative uA when discharging.
+		 */
+		ret = pmi8998_fg_get_capacity(chip, &temp);
+		if (ret) {
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			break;
+		}
+		if (temp == 100) {
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+			break;
+		}
+
+		ret = pmi8998_fg_get_current(chip, &temp);
+		if (ret) {
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+			break;
+		}
+		if (temp > 0)
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else if (temp < 0)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
@@ -536,8 +556,8 @@ static int pmi8998_fg_notifier_call(struct notifier_block *nb, unsigned long val
 						POWER_SUPPLY_PROP_STATUS, &propval);
 		if (ret)
 			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-
-		chip->status = propval.intval;
+		else
+			chip->status = propval.intval;
 
 		power_supply_changed(chip->batt_psy);
 
@@ -558,6 +578,14 @@ static int pmi8998_fg_notifier_call(struct notifier_block *nb, unsigned long val
 	}
 
 	return NOTIFY_OK;
+}
+
+static void pmi8998_fg_cleanup_notifier(void *data)
+{
+	struct pmi8998_fg_chip *chip = data;
+
+	power_supply_unreg_notifier(&chip->nb);
+	cancel_delayed_work_sync(&chip->status_changed_work);
 }
 
 static int pmi8998_fg_probe(struct platform_device *pdev)
@@ -624,6 +652,18 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	/* Optional: Get charger power supply for status checking */
+	chip->chg_psy = devm_power_supply_get_by_reference(chip->dev,
+							   "power-supplies");
+	if (IS_ERR(chip->chg_psy)) {
+		ret = PTR_ERR(chip->chg_psy);
+		if (ret != -ENOENT)
+			dev_warn(chip->dev, "Failed to get charger supply: %d\n", ret);
+		chip->chg_psy = NULL;
+	} else if (!chip->chg_psy) {
+		return -EPROBE_DEFER;
+	}
+
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
@@ -684,16 +724,14 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Optional: Get charger power supply for status checking */
-	chip->chg_psy = power_supply_get_by_reference(of_fwnode_handle(chip->dev->of_node),
-						      "power-supplies");
-	if (IS_ERR(chip->chg_psy)) {
-		ret = PTR_ERR(chip->chg_psy);
-		dev_warn(chip->dev, "Failed to get charger supply: %d\n", ret);
-		chip->chg_psy = NULL;
-	}
-
 	if (chip->chg_psy) {
+		union power_supply_propval propval;
+
+		if (!power_supply_get_property(chip->chg_psy,
+					       POWER_SUPPLY_PROP_STATUS,
+					       &propval))
+			chip->status = propval.intval;
+
 		INIT_DELAYED_WORK(&chip->status_changed_work,
 				  pmi8998_fg_status_changed_worker);
 
@@ -704,6 +742,12 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 				"Failed to register notifier: %d\n", ret);
 			return ret;
 		}
+
+		ret = devm_add_action_or_reset(chip->dev,
+					       pmi8998_fg_cleanup_notifier,
+					       chip);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
