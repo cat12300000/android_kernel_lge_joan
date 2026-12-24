@@ -65,10 +65,11 @@ MODULE_PARM_DESC(cpu_latency_us, "CPU wakeup latency limit while the screen is o
 
 /*
  * After sleeping with AOD the panel sometimes keeps showing its old image
- * although new frames are sent. Read its status on every such resume, log it
+ * although new frames are sent. Can read its status on every such resume, log it
  * when it changes, and power-cycle the panel if it is asleep or not displaying.
+ * Off by default: reading this early in the resume causes DSI FIFO errors.
  */
-static bool aod_check = true;
+static bool aod_check;
 module_param(aod_check, bool, 0644);
 MODULE_PARM_DESC(aod_check, "Read the panel status when resuming from AOD");
 
