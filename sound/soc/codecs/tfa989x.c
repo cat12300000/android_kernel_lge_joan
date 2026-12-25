@@ -558,6 +558,11 @@ static int tfa9897_init(struct regmap *regmap)
  * The table writes 0x02 and the tail touches 0x01, both of which are
  * status-only on the older parts; the 9872 repurposes them, which is why it
  * gets a regmap that allows writes below TFA989X_REVISIONNUMBER.
+ *
+ * Two bits differ from the vendor table, both for the low power modes the part
+ * enters by itself on a quiet signal: LPM0BYP (0x61 bit 1) and LPM1DIS (0x65
+ * bit 12) are set. With them clear, the amplifier was seen to disengage (SWS
+ * cleared) for about 0.3 s during quiet music on an LG V30, heard as cut-outs.
  */
 static const struct reg_sequence tfa9872_reg_init[] = {
 	{ 0x02, 0x2dc8 },
@@ -566,9 +571,9 @@ static const struct reg_sequence tfa9872_reg_init[] = {
 	{ 0x23, 0x0001 },
 	{ 0x51, 0x0000 },
 	{ 0x52, 0x5a1c },
-	{ 0x61, 0x0198 },
+	{ 0x61, 0x019a },	/* vendor: 0x0198 */
 	{ 0x63, 0x0a9a },
-	{ 0x65, 0x0a82 },
+	{ 0x65, 0x1a82 },	/* vendor: 0x0a82 */
 	{ 0x6f, 0x01e3 },
 	{ 0x70, 0x06fd },
 	{ 0x71, 0x307e },
