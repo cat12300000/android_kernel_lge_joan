@@ -1496,6 +1496,11 @@ static int alpha_pll_fabia_set_rate(struct clk_hw *hw, unsigned long rate,
 		return ret;
 
 	regmap_write(pll->clkr.regmap, PLL_L_VAL(pll), l);
+	/*
+	 * As downstream: calibrate at the rate in use, so that the PLL comes
+	 * out of reset without a glitch.
+	 */
+	regmap_write(pll->clkr.regmap, PLL_CAL_L_VAL(pll), l);
 	regmap_write(pll->clkr.regmap, PLL_FRAC(pll), a);
 
 	return __clk_alpha_pll_update_latch(pll);

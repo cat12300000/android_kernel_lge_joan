@@ -61,6 +61,7 @@ static const struct clk_div_table post_div_table_fabia_even[] = {
 
 /* Offsets and bits within the PLL's own register block */
 #define GPUPLL0_CAL_L_VAL	0x08
+#define GPUPLL0_RESET_N		BIT(2)
 #define GPUPLL0_UPDATE_BYPASS	BIT(23)
 
 static struct clk_alpha_pll gpupll0 = {
@@ -335,13 +336,15 @@ static int gpucc_msm8998_probe(struct platform_device *pdev)
 
 	/*
 	 * As downstream: let the PLL latch a new rate through the update/ack
-	 * handshake. The GPU keeps running from this PLL while it slews.
+	 * handshake, the GPU keeps running from this PLL while it slews. Then
+	 * take the PLL from OFF to STANDBY: in reset it never acks an update.
 	 */
 	regmap_read(regmap, gpupll0.offset, &mode);
 	regmap_read(regmap, gpupll0.offset + GPUPLL0_CAL_L_VAL, &cal_l);
 	dev_info(&pdev->dev, "gpupll0 at boot: mode 0x%08x, cal_l 0x%02x\n",
 		 mode, cal_l);
 	regmap_set_bits(regmap, gpupll0.offset, GPUPLL0_UPDATE_BYPASS);
+	regmap_set_bits(regmap, gpupll0.offset, GPUPLL0_RESET_N);
 
 	/* force periph logic on to avoid perf counter corruption */
 	regmap_write_bits(regmap, gfx3d_clk.clkr.enable_reg, BIT(13), BIT(13));
