@@ -1836,9 +1836,14 @@ static void vdec_inst_init(struct venus_inst *inst)
 	inst->fw_min_cnt = 8;
 	inst->out_width = frame_width_min(inst);
 	inst->out_height = frame_height_min(inst);
-	inst->fps = 30;
+	/*
+	 * Only used to pick the clock and bandwidth votes. Userspace that never
+	 * calls S_PARM (Android's V4L2 Codec2 decoder) would otherwise get the
+	 * votes of a 30 fps stream for a 60 fps one.
+	 */
+	inst->fps = 60;
 	inst->timeperframe.numerator = 1;
-	inst->timeperframe.denominator = 30;
+	inst->timeperframe.denominator = 60;
 	inst->opb_buftype = HFI_BUFFER_OUTPUT;
 }
 
